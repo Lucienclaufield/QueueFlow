@@ -219,3 +219,312 @@ div.stButton > button {
 }
 </style>
 """, unsafe_allow_html=True)
+
+# ==============================
+# QUEUEFLOW USER INTERFACE
+# ==============================
+
+st.sidebar.title("🎫 QueueFlow")
+st.sidebar.caption("Sistem Manajemen Antrean")
+
+menu = st.sidebar.radio(
+    "MENU UTAMA",
+    [
+        "Dashboard",
+        "Ambil Antrean",
+        "Antrean",
+        "Manajemen Loket",
+        "Riwayat"
+    ]
+)
+
+counters, waiting, serving, stats = get_state()
+
+# ==============================
+# DASHBOARD
+# ==============================
+
+if menu == "Dashboard":
+    st.title("Dashboard")
+    st.caption("Ringkasan aktivitas antrean hari ini.")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Total Pengunjung", stats["total"])
+    col2.metric("Menunggu", stats["waiting"])
+    col3.metric("Sedang Dilayani", stats["serving"])
+    col4.metric("Selesai", stats["completed"])
+
+    st.divider()
+
+    st.subheader("Antrean yang Menunggu")
+
+    if waiting:
+        for ticket in waiting[:5]:
+            with st.container(border=True):
+                col1, col2 = st.columns([2, 3])
+                col1.markdown(
+                    f"### {ticket['number']}"
+                )
+                col2.write(
+                    f"**{ticket['visitor_name']}**"
+                )
+                st.caption(f"Layanan: {ticket['service']}")
+    else:
+        st.info("Belum ada antrean yang menunggu.")
+
+    st.subheader("Status Loket")
+
+    if counters:
+        cols = st.columns(min(len(counters), 3))
+
+        for i, counter in enumerate(counters):
+            with cols[i % len(cols)]:
+                with st.container(border=True):
+                    st.markdown(f"### {counter['name']}")
+
+                    current = counter["current"]
+
+                    if current:
+                        st.success("Sedang melayani")
+                        st.markdown(
+                            f"**{current['number']}**"
+                        )
+                        st.write(current["visitor_name"])
+                    else:
+                        st.info("Loket tersedia")
+
+# ==============================
+# AMBIL ANTREAN
+# ==============================
+
+elif menu == "Ambil Antrean":
+    st.title("Ambil Nomor Antrean")
+    st.caption("Silakan isi data pengunjung.")
+
+    with st.form("ticket_form"):
+        visitor_name = st.text_input(
+            "Nama Pengunjung",
+            placeholder="Masukkan nama lengkap"
+        )
+
+        service = st.selectbox(
+            "Pilih Layanan",
+            [
+                "Layanan Umum",
+                "Administrasi",
+                "Pembayaran",
+                "Konsultasi",
+                "Layanan Lainnya"
+            ]
+        )
+
+        submitted = st.form_submit_button(
+            "🎫 Ambil Nomor Antrean",
+            use_container_width=True
+        )
+
+        if submitted:
+            if not visitor_name.strip():
+                st.error("Nama pengunjung wajib diisi.")
+            else:
+                number = create_ticket(visitor_name, service)
+                st.session_state["last_ticket"] = number
+                st.rerun()
+
+    if st.session_state.get("last_ticket"):
+        st.divider()
+        st.success("Nomor antrean berhasil dibuat!")
+
+        st.markdown(
+            f"<div class='panel'>"
+            f"<p>Nomor Antrean Anda</p>"
+            f"<div class='ticket'>{st.session_state['last_ticket']}</div>"
+            f"<p>Mohon tunggu hingga nomor Anda dipanggil.</p>"
+            f"</div>",
+            unsafe_allow_html=True
+        )
+
+# ==============================
+# ANTREAN
+# ==============================
+
+elif menu == "Antrean":
+    st.title("Manajemen Antrean")
+    st.caption("Sistem FIFO: yang datang lebih dahulu dilayani lebih dahulu.")
+
+    st.subheader("Daftar Antrean Menunggu")
+
+    if waiting:
+        for ticket in waiting:
+            with st.container(border=True):
+                col1, col2 = st.columns([1, 3])
+
+                col1.markdown(
+                    f"### {ticket['number']}"
+                )
+
+                col2.write(
+                    f"**{ticket['visitor_name']}**"
+                )
+                col2.caption(
+                    f"Layanan: {ticket['service']} | "
+                    f"Masuk: {ticket['created_at']}"
+                )
+    else:
+        st.info("Tidak ada antrean yang menunggu.")
+
+    st.divider()
+    st.subheader("Pengunjung Sedang Dilayani")
+
+    if serving:
+        for ticket in serving:
+            with st.container(border=True):
+                st.markdown(f"### {ticket['number']}")
+                st.write(f"Nama: {ticket['visitor_name']}")
+                st.write(f"Loket: {ticket['counter_name']}")
+    else:
+        st.info("Belum ada pengunjung yang sedang dilayani.")
+
+# ==============================
+# MANAJEMEN LOKET
+# ==============================
+
+elif menu == "Manajemen Loket":
+    st.title("Manajemen Loket")
+    st.caption("Panggil dan selesaikan antrean di setiap loket.")
+
+    with st.expander("➕ Tambahkan Loket"):
+        with st.form("add_counter_form"):
+            counter_name = st.text_input(
+                "Nama Loket",
+                placeholder="Contoh: Loket 03"
+            )
+
+            add_submitted = st.form_submit_button(
+                "Tambah Loket"
+            )
+
+            if add_submitted:
+                if not counter_name.strip():
+                    st.error("Nama loket harus diisi.")
+                else:
+                    try:
+                        add_counter(counter_name)
+                        st.success("Loket berhasil ditambahkan.")
+                        st.rerun()
+                    except ValueError as e:
+                        st.error(str(e))
+
+    st.divider()
+
+    if not counters:
+        st.info("Belum ada loket aktif.")
+
+    for counter in counters:
+        with st.container(border=True):
+            st.subheader(counter["name"])
+
+            current = counter["current"]
+
+            if current:
+                st.success("Sedang melayani")
+
+                st.markdown(
+                    f"<div class='ticket'>{current['number']}</div>",
+                    unsafe_allow_html=True
+                )
+
+                st.write(f"Nama: {current['visitor_name']}")
+                st.write(f"Layanan: {current['service']}")
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    if st.button(
+                        "🔊 Panggil Ulang",
+                        key=f"recall_{counter['id']}",
+                        use_container_width=True
+                    ):
+                        announce(
+                            current["number"],
+                            current["visitor_name"],
+                            counter["name"]
+                        )
+
+                with col2:
+                    if st.button(
+                        "✅ Selesaikan",
+                        key=f"complete_{counter['id']}",
+                        use_container_width=True
+                    ):
+                        complete_ticket(counter["id"])
+                        st.success("Antrean selesai dilayani.")
+                        st.rerun()
+
+            else:
+                st.info("Loket tersedia.")
+
+                if st.button(
+                    "📢 Panggil Antrean Berikutnya",
+                    key=f"call_{counter['id']}",
+                    use_container_width=True
+                ):
+                    try:
+                        ticket = call_next(counter["id"])
+                        st.success(
+                            f"Memanggil {ticket['number']} - "
+                            f"{ticket['visitor_name']}"
+                        )
+                        st.rerun()
+                    except ValueError as e:
+                        st.warning(str(e))
+
+# ==============================
+# RIWAYAT
+# ==============================
+
+elif menu == "Riwayat":
+    st.title("Riwayat Antrean")
+    st.caption("Daftar pengunjung yang telah selesai dilayani.")
+
+    history = get_history()
+
+    if history:
+        df = pd.DataFrame(history)
+
+        df = df.rename(columns={
+            "number": "Nomor Antrean",
+            "visitor_name": "Nama Pengunjung",
+            "service": "Layanan",
+            "counter_name": "Loket",
+            "created_at": "Waktu Masuk",
+            "called_at": "Waktu Dipanggil",
+            "completed_at": "Waktu Selesai"
+        })
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        csv = df.to_csv(index=False).encode("utf-8-sig")
+
+        st.download_button(
+            "⬇️ Download Riwayat CSV",
+            data=csv,
+            file_name="riwayat_queueflow.csv",
+            mime="text/csv"
+        )
+    else:
+        st.info("Belum ada riwayat antrean.")
+
+# ==============================
+# FOOTER
+# ==============================
+
+st.sidebar.divider()
+st.sidebar.caption("QueueFlow • FIFO Queue System")
+st.sidebar.caption("Built with Python & Streamlit")
+
