@@ -103,7 +103,56 @@ def today():
     return datetime.now(WIB).date()
 
 
+def close_stale_tickets():
+    """Tiket menunggu/dilayani dari hari sebelumnya ditutup otomatis (status: dibatalkan)."""
+    today_str = today().isoformat()
+    with connect() as con:
+        stale = con.execute(
+            "SELECT 1 FROM tickets WHERE status IN ('waiting','serving') "
+            "AND substr(created_at,1,10) < ? LIMIT 1",
+            (today_str,)
+        ).fetchone()
+        if not stale:
+            return 0
+        cur = con.execute(
+            "UPDATE tickets SET status='cancelled', completed_at=? "
+            "WHERE status IN ('waiting','serving') AND substr(created_at,1,10) < ?",
+            (now(), today_str)
+        )
+        return cur.rowcount
+
+
+def reset_queue():
+    """Reset manual: batalkan semua tiket aktif hari ini dan mulai nomor lagi dari 001.
+
+    Tiket hari ini tetap tersimpan di riwayat; nomornya diberi akhiran '~jam'
+    agar nomor 001 bisa dipakai lagi. Mengembalikan jumlah tiket yang dibatalkan.
+    """
+    today_str = today().isoformat()
+    prefix = "Q" + today().strftime("%Y%m%d") + "-"
+    suffix = "~" + datetime.now(WIB).strftime("%H%M%S")
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        cur = con.execute(
+            "UPDATE tickets SET status='cancelled', completed_at=? "
+            "WHERE status IN ('waiting','serving')",
+            (now(),)
+        )
+        cancelled = cur.rowcount
+        con.execute(
+            "UPDATE tickets SET number = number || ? "
+            "WHERE number LIKE ? AND number NOT LIKE '%~%'",
+            (suffix, prefix + "%")
+        )
+        con.execute(
+            "DELETE FROM announcements WHERE substr(created_at,1,10)=?",
+            (today_str,)
+        )
+        return cancelled
+
+
 def get_state():
+    close_stale_tickets()
     with connect() as con:
         counters = [
             dict(r) for r in con.execute(
@@ -204,7 +253,7 @@ def create_ticket(name, service):
         # Nomor internal: Q20261203-A-001 (yang ditampilkan ke pengunjung: A-001).
         prefix = f"Q{today().strftime('%Y%m%d')}-{service_code(service)}-"
         count = con.execute(
-            "SELECT COUNT(*) FROM tickets WHERE number LIKE ?",
+            "SELECT COUNT(*) FROM tickets WHERE number LIKE ? AND number NOT LIKE '%~%'",
             (prefix + "%",)
         ).fetchone()[0]
         number = f"{prefix}{count + 1:03d}"
@@ -320,7 +369,7 @@ def get_history():
                        t.called_at, t.completed_at
                 FROM tickets t
                 LEFT JOIN counters c ON c.id=t.counter_id
-                WHERE t.status IN ('completed','skipped')
+                WHERE t.status IN ('completed','skipped','cancelled')
                 ORDER BY t.completed_at DESC
             """)
         ]
@@ -998,8 +1047,11 @@ def live_ticket():
     if not number:
         return
     info = get_ticket_status(number)
+    # Setelah reset, nomor bisa dipakai ulang orang lain: pemilik lama tidak boleh melihat tiket itu.
+    if info is not None and is_owner and saved_name and info["visitor_name"] != saved_name:
+        info = None
     if info is None:
-        notice("warning", "Nomor antrean tidak ditemukan.")
+        notice("warning", "Nomor antrean tidak ditemukan atau antrean sudah direset. Silakan ambil nomor baru.")
         return
     name = saved_name if (is_owner and saved_name) else mask_name(info["visitor_name"])
 
@@ -1009,6 +1061,9 @@ def live_ticket():
     elif info["status"] == "completed":
         status_html = badge("Selesai dilayani", "gray")
         catatan = "Terima kasih telah menggunakan layanan kami."
+    elif info["status"] == "cancelled":
+        status_html = badge("Antrean dibatalkan", "red")
+        catatan = "Antrean telah ditutup atau direset petugas. Silakan ambil nomor baru."
     elif info["status"] == "skipped":
         status_html = badge("Nomor dilewati", "red")
         catatan = "Anda tidak hadir saat dipanggil. Silakan ambil nomor baru."
@@ -1032,6 +1087,8 @@ def render_print_button():
         return
     info = get_ticket_status(number)
     if info is None or info["status"] not in ("waiting", "serving"):
+        return
+    if is_owner and saved_name and info["visitor_name"] != saved_name:
         return
     name = saved_name if (is_owner and saved_name) else mask_name(info["visitor_name"])
     print_button(info["number"], name, info["service"], info["created_at"])
@@ -1281,6 +1338,7 @@ def admin_counters_live():
 # ROUTING
 # =========================================================
 init_db()
+close_stale_tickets()
 
 mode = st.query_params.get("mode", "visitor").lower()
 if mode not in ("visitor", "admin", "display"):
@@ -1425,11 +1483,34 @@ else:
 
             admin_counters_live()
 
+            section("Reset Antrean")
+            _, _w, _s, _st = get_state()
+            st.caption(
+                "Membatalkan semua antrean yang masih menunggu atau sedang dilayani, lalu nomor "
+                "tiap layanan mulai lagi dari 001. Riwayat tetap tersimpan. "
+                f"Saat ini: {len(_w)} menunggu, {len(_s)} sedang dilayani."
+            )
+
+            def _do_reset():
+                try:
+                    n = reset_queue()
+                    flash("success", f"Antrean direset. {n} tiket dibatalkan, nomor mulai lagi dari 001.")
+                except Exception:
+                    flash("error", "Reset gagal. Coba lagi.")
+                st.session_state["confirm_reset"] = False
+
+            st.checkbox("Saya yakin ingin mereset antrean hari ini", key="confirm_reset")
+            st.button(
+                "Reset Antrean Hari Ini",
+                disabled=not st.session_state.get("confirm_reset", False),
+                on_click=_do_reset
+            )
+
         elif menu == "Riwayat":
-            page_title("Riwayat Antrean", "Antrean yang sudah selesai atau dilewati.")
+            page_title("Riwayat Antrean", "Antrean yang sudah selesai, dilewati, atau dibatalkan.")
             history = get_history()
             if history:
-                status_label = {"completed": "Selesai", "skipped": "Dilewati"}
+                status_label = {"completed": "Selesai", "skipped": "Dilewati", "cancelled": "Dibatalkan"}
                 headers = ["Nomor", "Nama", "Layanan", "Loket", "Status", "Masuk", "Dipanggil", "Selesai"]
 
                 def row_values(r):
