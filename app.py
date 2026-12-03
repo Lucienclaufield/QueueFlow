@@ -526,5 +526,4 @@ elif menu == "Riwayat":
 
 st.sidebar.divider()
 st.sidebar.caption("QueueFlow • FIFO Queue System")
-st.sidebar.caption("Built with Python & Streamlit")
 
