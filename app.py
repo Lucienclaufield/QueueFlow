@@ -569,6 +569,8 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   background:transparent !important; color:var(--ink) !important; }
 [data-baseweb="popover"] li:hover, [role="option"]:hover, [role="option"][aria-selected="true"] {
   background:var(--blue-soft) !important; }
+/* Sembunyikan "Press Enter to submit form" dan penghitung karakter (batas 40 tetap berlaku) */
+[data-testid="InputInstructions"], [data-testid="stTextInput"] [data-testid*="nstructions"] { display:none !important; }
 label p { font-weight:600; font-size:.9rem; }
 
 /* ---------- Tombol: primary = isi biru, secondary = outline ---------- */
