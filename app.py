@@ -304,12 +304,12 @@ def call_next(counter_id):
             SET status='serving', called_at=?, counter_id=?
             WHERE id=?
         """, (now(), counter_id, ticket["id"]))
-        con.execute("""
+        ann = con.execute("""
             INSERT INTO announcements(number, visitor_name, counter_name, created_at)
             VALUES(?,?,?,?)
         """, (ticket["number"], ticket["visitor_name"], counter["name"], now()))
 
-        return dict(ticket) | {"counter_name": counter["name"]}
+        return dict(ticket) | {"counter_name": counter["name"], "ann_id": ann.lastrowid}
 
 
 def recall_ticket(counter_id):
@@ -325,11 +325,11 @@ def recall_ticket(counter_id):
         """, (counter_id,)).fetchone()
         if not row:
             raise ValueError("Tidak ada pengunjung yang sedang dilayani di loket ini.")
-        con.execute("""
+        ann = con.execute("""
             INSERT INTO announcements(number, visitor_name, counter_name, created_at)
             VALUES(?,?,?,?)
         """, (row["number"], row["visitor_name"], row["counter_name"], now()))
-        return dict(row)
+        return dict(row) | {"ann_id": ann.lastrowid}
 
 
 def finish_ticket(counter_id, status):
@@ -373,6 +373,77 @@ def get_history():
                 ORDER BY t.completed_at DESC
             """)
         ]
+
+
+def _minutes(a, b):
+    return f"(julianday({a}) - julianday({b})) * 1440"
+
+
+def get_report_months():
+    """Daftar bulan (YYYY-MM) yang punya data, terbaru dulu; bulan ini selalu ada."""
+    with connect() as con:
+        months = [r[0] for r in con.execute(
+            "SELECT DISTINCT substr(created_at,1,7) FROM tickets ORDER BY 1 DESC"
+        )]
+    this_month = today().strftime("%Y-%m")
+    if this_month not in months:
+        months.insert(0, this_month)
+    return months
+
+
+def get_monthly_report(month):
+    """Rekap satu bulan (month = 'YYYY-MM'): ringkasan, per layanan, per loket, per hari."""
+    with connect() as con:
+        con.row_factory = sqlite3.Row
+        summary = dict(con.execute(f"""
+            SELECT COUNT(*) AS total,
+                   SUM(status='completed') AS completed,
+                   SUM(status='skipped') AS skipped,
+                   SUM(status='cancelled') AS cancelled,
+                   AVG(CASE WHEN called_at IS NOT NULL THEN {_minutes('called_at','created_at')} END) AS avg_wait,
+                   AVG(CASE WHEN status='completed' AND called_at IS NOT NULL
+                            THEN {_minutes('completed_at','called_at')} END) AS avg_service
+            FROM tickets WHERE substr(created_at,1,7)=?
+        """, (month,)).fetchone())
+        summary = {k: (v or 0) if k in ("total", "completed", "skipped", "cancelled") else v
+                   for k, v in summary.items()}
+
+        per_service = [dict(r) for r in con.execute(f"""
+            SELECT service, COUNT(*) AS total,
+                   SUM(status='completed') AS completed,
+                   SUM(status='skipped') AS skipped,
+                   SUM(status='cancelled') AS cancelled,
+                   AVG(CASE WHEN called_at IS NOT NULL THEN {_minutes('called_at','created_at')} END) AS avg_wait
+            FROM tickets WHERE substr(created_at,1,7)=?
+            GROUP BY service ORDER BY total DESC, service
+        """, (month,))]
+
+        per_counter = [dict(r) for r in con.execute(f"""
+            SELECT c.name AS counter, COUNT(*) AS called,
+                   SUM(t.status='completed') AS completed,
+                   SUM(t.status='skipped') AS skipped,
+                   AVG(CASE WHEN t.status='completed' THEN {_minutes('t.completed_at','t.called_at')} END) AS avg_service
+            FROM tickets t JOIN counters c ON c.id=t.counter_id
+            WHERE substr(t.created_at,1,7)=? AND t.called_at IS NOT NULL
+            GROUP BY c.id ORDER BY c.id
+        """, (month,))]
+
+        per_day = [dict(r) for r in con.execute("""
+            SELECT substr(created_at,1,10) AS day, COUNT(*) AS total,
+                   SUM(status='completed') AS completed,
+                   SUM(status='skipped') AS skipped,
+                   SUM(status='cancelled') AS cancelled
+            FROM tickets WHERE substr(created_at,1,7)=?
+            GROUP BY day ORDER BY day
+        """, (month,))]
+
+        detail = [dict(r) for r in con.execute("""
+            SELECT t.number, t.visitor_name, t.service, t.status,
+                   c.name AS counter_name, t.created_at, t.called_at, t.completed_at
+            FROM tickets t LEFT JOIN counters c ON c.id=t.counter_id
+            WHERE substr(t.created_at,1,7)=? ORDER BY t.id
+        """, (month,))]
+    return summary, per_service, per_counter, per_day, detail
 
 
 # =========================================================
@@ -440,6 +511,18 @@ def fmt_tanggal(ts):
         return f"{d.day} {BULAN[d.month - 1]} {d.year}", d.strftime("%H:%M")
     except (ValueError, TypeError):
         return str(ts), ""
+
+
+def fmt_menit(x):
+    return "—" if x is None else f"{x:.1f} mnt"
+
+
+def fmt_bulan(month):
+    try:
+        y, m = month.split("-")
+        return f"{BULAN[int(m) - 1]} {y}"
+    except (ValueError, IndexError):
+        return str(month)
 
 
 def csv_safe(value):
@@ -873,6 +956,7 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
 </style></head><body>__BAR__<script>
 (function () {
   var TEXT = __TEXT__;
+  var CID = __CID__;
   var statusEl = document.getElementById('st');
   function setStatus(s) { if (statusEl) statusEl.textContent = s; }
   var P = window;
@@ -923,27 +1007,41 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
   }
 
   function play() { chime(); setTimeout(say, 950); }
+
+  // Setiap panggilan hanya diputar otomatis sekali (ding-dong + 2x ucapan).
+  // Rerun halaman tidak akan mengulanginya; ulangi lewat tombol Panggil Lagi.
+  var KEY = 'qf_called_' + CID, store = null;
+  try { store = P.sessionStorage; } catch (e) {}
+  function alreadyPlayed() { try { return !!store && store.getItem(KEY) === '1'; } catch (e) { return false; } }
+  function markPlayed() { try { if (store) store.setItem(KEY, '1'); } catch (e) {} }
+
   var btn = document.getElementById('re');
   if (btn) btn.addEventListener('click', function () { setStatus('Memutar…'); play(); });
-  play();
+  if (CID !== null && alreadyPlayed()) {
+    setStatus('Sudah diumumkan 2x');
+  } else {
+    markPlayed();
+    play();
+  }
 })();
 </script></body></html>"""
 
 
-def speak_component(text, title, visible=True):
-    """Bunyi 'ding-dong' lalu pengumuman suara (2x). Berjalan otomatis saat komponen muncul."""
+def speak_component(text, title, visible=True, call_id=None):
+    """Bunyi 'ding-dong' lalu pengumuman suara (2x). Otomatis sekali per panggilan (call_id)."""
     bar = ""
     if visible:
         bar = (
             '<div class="bar"><div><div class="t">Sedang memanggil</div>'
             f'<div class="n">{_e(title)}</div></div>'
             '<div class="r"><span id="st" class="st">Memutar suara…</span>'
-            '<button id="re">Putar ulang</button></div></div>'
+            '<button id="re">Putar suara lagi</button></div></div>'
         )
     page = (SPEAK_TMPL
             .replace("__ROOT__", root_css(get_theme()))
             .replace("__BAR__", bar)
-            .replace("__TEXT__", js_str(text)))
+            .replace("__TEXT__", js_str(text))
+            .replace("__CID__", js_str(call_id) if call_id is not None else "null"))
     components.html(page, height=64 if visible else 0)
 
 
@@ -1150,7 +1248,7 @@ def live_display():
             speak_component(
                 spoken_text(ann["number"], ann["visitor_name"], ann["counter_name"]),
                 f'{ann["number"]} → {ann["counter_name"]}',
-                visible=False
+                visible=False, call_id=ann["id"]
             )
 
 
@@ -1223,6 +1321,8 @@ def render_waiting_list(waiting, limit):
 @live(ADMIN_REFRESH_SEC)
 def admin_dashboard_live():
     counters, waiting, serving, stats = get_state()
+    t = datetime.now(WIB)
+    st.caption(f"Data hari ini: {HARI[t.weekday()]}, {t.day} {BULAN[t.month - 1]} {t.year} · otomatis mulai dari nol setiap ganti hari")
 
     metric_row([
         ("Total Pengunjung", stats["total"], "blue"),
@@ -1274,9 +1374,10 @@ def admin_calling_live():
             c1, c2 = st.columns(2)
             with c1:
                 if st.button(
-                    "Panggil Ulang",
+                    "Panggil Lagi",
                     key=f"recall_{counter['id']}",
-                    use_container_width=True
+                    use_container_width=True,
+                    help="Umumkan lagi nomor ini (suara 2x). Layar TV ikut mengumumkan."
                 ):
                     try:
                         row = recall_ticket(counter["id"])
@@ -1284,6 +1385,7 @@ def admin_calling_live():
                             "number": row["number"],
                             "visitor": row["visitor_name"],
                             "counter": row["counter_name"],
+                            "id": row["ann_id"],
                             "force": True,
                         }
                     except ValueError as e:
@@ -1316,6 +1418,7 @@ def admin_calling_live():
                         "number": ticket["number"],
                         "visitor": ticket["visitor_name"],
                         "counter": counter["name"],
+                        "id": ticket["ann_id"],
                     }
                     flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}")
                     st.rerun()
@@ -1436,7 +1539,7 @@ else:
 
         menu = st.radio(
             "Menu Admin",
-            ["Dashboard", "Pemanggilan Antrean", "Manajemen Loket", "Riwayat"],
+            ["Dashboard", "Pemanggilan Antrean", "Manajemen Loket", "Riwayat", "Laporan Bulanan"],
             horizontal=True,
             label_visibility="collapsed"
         )
@@ -1449,7 +1552,7 @@ else:
             speak_component(
                 spoken_text(announcement["number"], announcement["visitor"], announcement["counter"]),
                 f'{announcement["number"]} → {announcement["counter"]}',
-                visible=True
+                visible=True, call_id=announcement.get("id")
             )
 
         if menu == "Dashboard":
@@ -1539,5 +1642,103 @@ else:
                 )
             else:
                 empty_state("Belum ada riwayat antrean.")
+
+        elif menu == "Laporan Bulanan":
+            page_title("Laporan Bulanan", "Rekap pengunjung masuk dan layanan per bulan, siap diunduh untuk laporan.")
+            months = get_report_months()
+            month = st.selectbox("Pilih bulan", months, format_func=fmt_bulan)
+            summary, per_service, per_counter, per_day, detail = get_monthly_report(month)
+
+            if summary["total"] == 0:
+                empty_state(f"Belum ada data antrean pada {fmt_bulan(month)}.")
+            else:
+                metric_row([
+                    ("Total Masuk", summary["total"], "blue"),
+                    ("Selesai", summary["completed"], "green"),
+                    ("Dilewati", summary["skipped"], "amber"),
+                    ("Dibatalkan", summary["cancelled"], "gray"),
+                    ("Rata-rata Tunggu", fmt_menit(summary["avg_wait"]), "blue"),
+                    ("Rata-rata Layanan", fmt_menit(summary["avg_service"]), "blue"),
+                ])
+
+                section("Per Layanan")
+                html_table(
+                    ["Layanan", "Kode", "Masuk", "Selesai", "Dilewati", "Dibatalkan", "Rata-rata tunggu"],
+                    [[r["service"], service_code(r["service"]), r["total"], r["completed"] or 0,
+                      r["skipped"] or 0, r["cancelled"] or 0, fmt_menit(r["avg_wait"])]
+                     for r in per_service]
+                )
+
+                section("Per Loket")
+                if per_counter:
+                    html_table(
+                        ["Loket", "Dipanggil", "Selesai", "Dilewati", "Rata-rata layanan"],
+                        [[r["counter"], r["called"], r["completed"] or 0, r["skipped"] or 0,
+                          fmt_menit(r["avg_service"])] for r in per_counter]
+                    )
+                else:
+                    empty_state("Belum ada antrean yang dipanggil pada bulan ini.")
+
+                section("Per Hari")
+                html_table(
+                    ["Tanggal", "Masuk", "Selesai", "Dilewati", "Dibatalkan"],
+                    [[fmt_tanggal(r["day"] + " 00:00:00")[0], r["total"], r["completed"] or 0,
+                      r["skipped"] or 0, r["cancelled"] or 0] for r in per_day]
+                )
+
+                # --- Unduhan CSV ---
+                label = {"completed": "Selesai", "skipped": "Dilewati", "cancelled": "Dibatalkan",
+                         "waiting": "Menunggu", "serving": "Dilayani"}
+                rekap = io.StringIO()
+                w = csv.writer(rekap)
+                w.writerow([f"Laporan Antrean {APP_NAME}", fmt_bulan(month)])
+                w.writerow([])
+                w.writerow(["RINGKASAN"])
+                w.writerow(["Total masuk", "Selesai", "Dilewati", "Dibatalkan", "Rata-rata tunggu (mnt)", "Rata-rata layanan (mnt)"])
+                w.writerow([summary["total"], summary["completed"], summary["skipped"], summary["cancelled"],
+                            "" if summary["avg_wait"] is None else round(summary["avg_wait"], 1),
+                            "" if summary["avg_service"] is None else round(summary["avg_service"], 1)])
+                w.writerow([])
+                w.writerow(["PER LAYANAN"])
+                w.writerow(["Layanan", "Kode", "Masuk", "Selesai", "Dilewati", "Dibatalkan", "Rata-rata tunggu (mnt)"])
+                for r in per_service:
+                    w.writerow([csv_safe(r["service"]), service_code(r["service"]), r["total"], r["completed"] or 0,
+                                r["skipped"] or 0, r["cancelled"] or 0,
+                                "" if r["avg_wait"] is None else round(r["avg_wait"], 1)])
+                w.writerow([])
+                w.writerow(["PER LOKET"])
+                w.writerow(["Loket", "Dipanggil", "Selesai", "Dilewati", "Rata-rata layanan (mnt)"])
+                for r in per_counter:
+                    w.writerow([csv_safe(r["counter"]), r["called"], r["completed"] or 0, r["skipped"] or 0,
+                                "" if r["avg_service"] is None else round(r["avg_service"], 1)])
+                w.writerow([])
+                w.writerow(["PER HARI"])
+                w.writerow(["Tanggal", "Masuk", "Selesai", "Dilewati", "Dibatalkan"])
+                for r in per_day:
+                    w.writerow([r["day"], r["total"], r["completed"] or 0, r["skipped"] or 0, r["cancelled"] or 0])
+
+                rinci = io.StringIO()
+                w2 = csv.writer(rinci)
+                w2.writerow(["Nomor", "Nama", "Layanan", "Loket", "Status", "Masuk", "Dipanggil", "Selesai"])
+                for r in detail:
+                    w2.writerow([csv_safe(r["number"]), csv_safe(r["visitor_name"]), csv_safe(r["service"]),
+                                 csv_safe(r["counter_name"] or ""), label.get(r["status"], r["status"]),
+                                 r["created_at"] or "", r["called_at"] or "", r["completed_at"] or ""])
+
+                d1, d2 = st.columns(2)
+                with d1:
+                    st.download_button(
+                        "Unduh Rekap Bulanan (CSV)",
+                        data=rekap.getvalue().encode("utf-8-sig"),
+                        file_name=f"rekap_{month}.csv", mime="text/csv",
+                        use_container_width=True, type="primary"
+                    )
+                with d2:
+                    st.download_button(
+                        "Unduh Rincian Tiket (CSV)",
+                        data=rinci.getvalue().encode("utf-8-sig"),
+                        file_name=f"rincian_{month}.csv", mime="text/csv",
+                        use_container_width=True
+                    )
 
         render_footer()
