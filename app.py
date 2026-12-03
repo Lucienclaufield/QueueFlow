@@ -217,3 +217,5 @@ div.stButton > button {
     border: 1px solid var(--secondary-background-color);
     border-radius: 10px;
 }
+</style>
+""", unsafe_allow_html=True)
