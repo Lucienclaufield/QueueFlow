@@ -962,51 +962,104 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
   var P = window;
   try { if (window.parent && window.parent.speechSynthesis) P = window.parent; } catch (e) {}
   var synth = P.speechSynthesis, UT = P.SpeechSynthesisUtterance;
+  var AC = P.AudioContext || P.webkitAudioContext;
 
-  function chime() {
+  // Hanya pemutaran terbaru yang berjalan. Pemutaran lama otomatis berhenti,
+  // jadi bunyi dan suara tidak pernah bertumpuk.
+  function newToken() { P.__qfSeq = (P.__qfSeq || 0) + 1; return P.__qfSeq; }
+  function alive(t) { return P.__qfSeq === t; }
+
+  // Satu AudioContext dipakai bersama (membuat baru tiap panggilan bikin bunyi terpotong).
+  function getCtx() {
     try {
-      var AC = P.AudioContext || P.webkitAudioContext;
-      if (!AC) return;
-      var ctx = new AC();
-      if (ctx.resume) ctx.resume();
-      [[880, 0], [659, 0.42]].forEach(function (n) {
-        var o = ctx.createOscillator(), g = ctx.createGain();
-        o.type = 'sine'; o.frequency.value = n[0];
-        o.connect(g); g.connect(ctx.destination);
-        var t = ctx.currentTime + n[1];
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.exponentialRampToValueAtTime(0.25, t + 0.03);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.7);
-        o.start(t); o.stop(t + 0.75);
-      });
-      setTimeout(function () { try { ctx.close(); } catch (e) {} }, 1600);
-    } catch (e) {}
+      if (!AC) return null;
+      if (!P.__qfCtx || P.__qfCtx.state === 'closed') P.__qfCtx = new AC();
+      return P.__qfCtx;
+    } catch (e) { return null; }
   }
 
-  function say() {
+  // "Ding-dong" ~1.6 detik. Pengumuman baru dimulai SETELAH bunyi selesai.
+  function chime(token, done) {
+    var ctx = getCtx(), finished = false;
+    function finish() { if (!finished) { finished = true; done(); } }
+    if (!ctx) { finish(); return; }
+    function start() {
+      if (finished || !alive(token)) return;
+      if (ctx.state !== 'running') { finish(); return; }   // diblokir browser: lewati bunyi
+      var t0 = ctx.currentTime + 0.08;
+      [[880, 0], [659, 0.55]].forEach(function (n) {
+        [[1, 0.28], [2, 0.07]].forEach(function (h) {      // nada dasar + harmonik lembut
+          var o = ctx.createOscillator(), g = ctx.createGain();
+          o.type = 'sine'; o.frequency.value = n[0] * h[0];
+          o.connect(g); g.connect(ctx.destination);
+          var t = t0 + n[1];
+          g.gain.setValueAtTime(0.0001, t);
+          g.gain.exponentialRampToValueAtTime(h[1], t + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.95);
+          o.start(t); o.stop(t + 1.0);
+        });
+      });
+      setTimeout(finish, 1700);
+    }
+    try {
+      var p = ctx.resume && ctx.resume();
+      if (p && p.then) {
+        p.then(start, finish);
+        // Jika resume lama (bunyi akan telat dan menabrak suara), lewati saja bunyinya.
+        setTimeout(function () { if (!finished && ctx.state !== 'running') finish(); }, 800);
+      } else { start(); }
+    } catch (e) { finish(); }
+  }
+
+  function pickVoice() {
+    try {
+      var vs = synth.getVoices() || [];
+      for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) return vs[i]; }
+    } catch (e) {}
+    return null;
+  }
+
+  // Ucapan 2x, berurutan (yang kedua mulai setelah yang pertama selesai).
+  function speakTwice(token) {
     if (!synth || !UT) { setStatus('Browser tidak mendukung suara'); return; }
-    synth.cancel();
+    try { synth.cancel(); } catch (e) {}
     setTimeout(function () {
-      var voice = null;
-      try {
-        var vs = synth.getVoices() || [];
-        for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) { voice = vs[i]; break; } }
-      } catch (e) {}
-      for (var k = 0; k < 2; k++) {
-        var u = new UT(TEXT);
-        u.lang = 'id-ID'; u.rate = 0.92;
+      if (!alive(token)) return;
+      var voice = pickVoice(), n = 0;
+      function one() {
+        if (!alive(token)) return;
+        n++;
+        var u = new UT(TEXT), moved = false;
+        u.lang = 'id-ID'; u.rate = 0.9;
         if (voice) u.voice = voice;
-        u.onstart = function () { setStatus('Suara diputar'); };
-        u.onend = function () { setStatus('Selesai diputar'); };
+        P.__qfUtt = u;   // jaga referensi agar tidak dibuang browser sebelum selesai
+        function next() {
+          if (moved) return; moved = true;
+          if (!alive(token)) return;
+          if (n < 2) setTimeout(one, 700); else setStatus('Selesai diumumkan 2x');
+        }
+        u.onstart = function () { if (alive(token)) setStatus('Pengumuman ' + n + ' dari 2'); };
+        u.onend = next;
         u.onerror = function (e) {
-          if (e && e.error === 'not-allowed') setStatus('Browser memblokir suara. Klik Putar ulang.');
+          if (e && e.error === 'not-allowed') {
+            moved = true; setStatus('Browser memblokir suara. Klik Putar suara lagi.');
+          } else if (e && (e.error === 'interrupted' || e.error === 'canceled')) {
+            moved = true;
+          } else { next(); }
         };
         synth.speak(u);
+        setTimeout(next, 15000);   // pengaman jika onend tidak pernah terpanggil
       }
-    }, 80);
+      one();
+    }, 250);
   }
 
-  function play() { chime(); setTimeout(say, 950); }
+  function play() {
+    var token = newToken();
+    setStatus('Memutar…');
+    try { if (synth) synth.cancel(); } catch (e) {}
+    chime(token, function () { if (alive(token)) speakTwice(token); });
+  }
 
   // Setiap panggilan hanya diputar otomatis sekali (ding-dong + 2x ucapan).
   // Rerun halaman tidak akan mengulanginya; ulangi lewat tombol Panggil Lagi.
@@ -1016,7 +1069,7 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
   function markPlayed() { try { if (store) store.setItem(KEY, '1'); } catch (e) {} }
 
   var btn = document.getElementById('re');
-  if (btn) btn.addEventListener('click', function () { setStatus('Memutar…'); play(); });
+  if (btn) btn.addEventListener('click', play);
   if (CID !== null && alreadyPlayed()) {
     setStatus('Sudah diumumkan 2x');
   } else {
