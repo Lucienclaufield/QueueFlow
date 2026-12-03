@@ -15,13 +15,17 @@ import streamlit.components.v1 as components
 # =========================================================
 APP_NAME = "QueueFlow"
 APP_TAGLINE = "Ambil nomor antrean, lalu tunggu panggilan."
-SERVICES = [
-    "Layanan Umum",
-    "Administrasi",
-    "Pembayaran",
-    "Konsultasi",
-    "Layanan Lainnya",
-]
+# Setiap layanan punya kode sendiri. Nomor antrean = KODE-URUT, mis. A-001, A-002, P-001.
+# Urutan dimulai lagi dari 001 setiap hari untuk tiap layanan.
+# Kode: 1-3 huruf/angka, harus unik, tanpa spasi atau tanda "-".
+SERVICE_CODES = {
+    "Layanan Umum": "U",
+    "Administrasi": "A",
+    "Pembayaran": "P",
+    "Konsultasi": "K",
+    "Layanan Lainnya": "L",
+}
+SERVICES = list(SERVICE_CODES)
 SPEAK_NAME = True          # True: pengumuman suara menyebut nama pengunjung
 TICKET_COOLDOWN_SEC = 15   # jeda minimal antar pengambilan nomor dari satu perangkat
 
@@ -185,10 +189,20 @@ def get_latest_announcement():
         return dict(row) if row else None
 
 
+def service_code(service):
+    """Kode layanan (mis. Administrasi -> A). Layanan tak dikenal memakai huruf pertamanya."""
+    code = str(SERVICE_CODES.get(service, "")).upper().replace("-", "").replace(" ", "")
+    if code:
+        return code
+    letters = [ch for ch in str(service).upper() if ch.isalnum()]
+    return letters[0] if letters else "X"
+
+
 def create_ticket(name, service):
     with connect() as con:
         con.execute("BEGIN IMMEDIATE")
-        prefix = "Q" + today().strftime("%Y%m%d") + "-"
+        # Nomor internal: Q20261203-A-001 (yang ditampilkan ke pengunjung: A-001).
+        prefix = f"Q{today().strftime('%Y%m%d')}-{service_code(service)}-"
         count = con.execute(
             "SELECT COUNT(*) FROM tickets WHERE number LIKE ?",
             (prefix + "%",)
@@ -326,8 +340,9 @@ def js_str(s):
 
 
 def short_no(number):
-    """Q20261203-012 -> 012"""
-    return str(number).split("-")[-1]
+    """Q20261203-A-001 -> A-001  (format lama Q20261203-012 -> 012)"""
+    parts = str(number).split("-")
+    return "-".join(parts[1:]) if len(parts) > 1 else str(number)
 
 
 def mask_name(name):
@@ -353,11 +368,19 @@ def terbilang(n):
     return " ".join(sat[int(d)] for d in str(n))
 
 
-def spoken_text(number, name, counter):
+def spoken_number(number):
+    """A-001 -> 'A, satu' ; 012 -> 'dua belas'"""
+    short = short_no(number)
+    letter, _, digits = short.rpartition("-")
     try:
-        num = terbilang(int(short_no(number)))
+        words = terbilang(int(digits))
     except ValueError:
-        num = str(number)
+        return short
+    return f"{letter}, {words}" if letter else words
+
+
+def spoken_text(number, name, counter):
+    num = spoken_number(number)
     who = f", atas nama {name}" if (SPEAK_NAME and name) else ""
     return f"Nomor antrean {num}{who}. Silakan menuju {counter}."
 
@@ -589,7 +612,7 @@ button:disabled { opacity:.45 !important; cursor:not-allowed !important; transfo
 .qf-item { display:flex; align-items:center; gap:1rem; background:var(--card); border:1px solid var(--line);
   border-radius:16px; padding:.9rem 1.1rem; margin-bottom:.6rem; transition:transform .15s ease, box-shadow .15s ease; }
 .qf-item:hover { transform:translateY(-2px); box-shadow:0 8px 20px var(--shadow); }
-.qf-item-num { font-size:1.1rem; font-weight:800; color:var(--blue); font-variant-numeric:tabular-nums; min-width:150px; }
+.qf-item-num { font-size:1.1rem; font-weight:800; color:var(--blue); font-variant-numeric:tabular-nums; min-width:165px; }
 .qf-item-meta { flex:1; }
 .qf-item-meta b { display:block; color:var(--ink); }
 .qf-item-meta span { font-size:.8rem; color:var(--muted); }
@@ -620,7 +643,7 @@ button:disabled { opacity:.45 !important; cursor:not-allowed !important; transfo
 .qf-disp-main { background:var(--btn); border-radius:28px; padding:2.2rem 2rem; text-align:center; box-shadow:0 18px 50px var(--shadow); }
 .qf-disp-main * { color:#fff !important; }
 .qf-disp-label { letter-spacing:.2em; font-size:.9rem; font-weight:700; opacity:.85; text-transform:uppercase; }
-.qf-disp-num { font-size:clamp(4.5rem, 15vw, 10rem); font-weight:800; line-height:1; letter-spacing:-.03em;
+.qf-disp-num { font-size:clamp(4rem, 13vw, 8.5rem); font-weight:800; line-height:1; letter-spacing:-.03em;
   font-variant-numeric:tabular-nums; margin:.4rem 0; }
 .qf-disp-loket { display:inline-block; background:rgba(255,255,255,.18); padding:.5rem 1.5rem; border-radius:999px; font-weight:700; font-size:1.5rem; }
 .qf-disp-code { opacity:.7; font-size:.9rem; margin-top:.9rem; }
@@ -939,9 +962,10 @@ def print_button(number, name, service, created_at):
 # =========================================================
 def live(run_every=5):
     def decorator(fn):
-        if hasattr(st, "fragment"):
+        frag = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+        if frag is not None:
             try:
-                return st.fragment(run_every=run_every)(fn)
+                return frag(run_every=run_every)(fn)
             except TypeError:
                 return fn
         return fn
@@ -1119,6 +1143,141 @@ def admin_login():
 
 
 # =========================================================
+# BAGIAN LIVE ADMIN (terbarui otomatis tanpa refresh halaman)
+# =========================================================
+ADMIN_REFRESH_SEC = 3   # seberapa sering data admin dicek ulang
+
+
+def render_waiting_list(waiting, limit):
+    if waiting:
+        for i, ticket in enumerate(waiting[:limit], start=1):
+            queue_item(
+                ticket["number"], ticket["visitor_name"], ticket["service"],
+                ticket["created_at"][11:16], posisi=i
+            )
+        if len(waiting) > limit:
+            st.caption(f"+ {len(waiting) - limit} antrean lainnya")
+    else:
+        empty_state("Belum ada antrean yang menunggu.")
+
+
+@live(ADMIN_REFRESH_SEC)
+def admin_dashboard_live():
+    counters, waiting, serving, stats = get_state()
+
+    metric_row([
+        ("Total Pengunjung", stats["total"], "blue"),
+        ("Menunggu", stats["waiting"], "amber"),
+        ("Sedang Dilayani", stats["serving"], "green"),
+        ("Selesai", stats["completed"], "gray"),
+        ("Rata-rata Tunggu", f"{stats['avg_wait']} mnt" if stats["avg_wait"] is not None else "—", "blue"),
+    ])
+
+    section("Antrean yang Menunggu")
+    render_waiting_list(waiting, 10)
+
+    section("Status Loket")
+    if counters:
+        grid(counters, min(len(counters), 3),
+             lambda c: loket_card(c["name"], c["current"]))
+    else:
+        empty_state("Belum ada loket aktif.")
+
+
+@live(ADMIN_REFRESH_SEC)
+def admin_calling_live():
+    counters, waiting, serving, stats = get_state()
+
+    section("Menunggu")
+    render_waiting_list(waiting, 8)
+
+    section("Loket")
+    if not counters:
+        notice("warning", "Belum ada loket aktif.")
+
+    def render_call(counter):
+        current = counter["current"]
+        loket_card(counter["name"], current)
+
+        if current:
+            if st.button(
+                "Selesai",
+                key=f"complete_{counter['id']}",
+                type="primary",
+                use_container_width=True
+            ):
+                try:
+                    complete_ticket(counter["id"])
+                    flash("success", "Antrean selesai dilayani.")
+                except ValueError as e:
+                    flash("warning", str(e))
+                st.rerun()
+            c1, c2 = st.columns(2)
+            with c1:
+                if st.button(
+                    "Panggil Ulang",
+                    key=f"recall_{counter['id']}",
+                    use_container_width=True
+                ):
+                    try:
+                        row = recall_ticket(counter["id"])
+                        st.session_state["announce"] = {
+                            "number": row["number"],
+                            "visitor": row["visitor_name"],
+                            "counter": row["counter_name"],
+                            "force": True,
+                        }
+                    except ValueError as e:
+                        flash("warning", str(e))
+                    st.rerun()
+            with c2:
+                if st.button(
+                    "Lewati",
+                    key=f"skip_{counter['id']}",
+                    use_container_width=True,
+                    help="Pengunjung tidak hadir saat dipanggil."
+                ):
+                    try:
+                        skip_ticket(counter["id"])
+                        flash("warning", "Nomor dilewati karena pengunjung tidak hadir.")
+                    except ValueError as e:
+                        flash("warning", str(e))
+                    st.rerun()
+        else:
+            if st.button(
+                "Panggil Antrean Berikutnya",
+                key=f"call_{counter['id']}",
+                type="primary",
+                use_container_width=True,
+                disabled=not waiting
+            ):
+                try:
+                    ticket = call_next(counter["id"])
+                    st.session_state["announce"] = {
+                        "number": ticket["number"],
+                        "visitor": ticket["visitor_name"],
+                        "counter": counter["name"],
+                    }
+                    flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}")
+                    st.rerun()
+                except ValueError as e:
+                    notice("warning", str(e))
+
+    grid(counters, min(len(counters), 3), render_call)
+
+
+@live(ADMIN_REFRESH_SEC)
+def admin_counters_live():
+    counters, waiting, serving, stats = get_state()
+    section("Daftar Loket")
+    if counters:
+        grid(counters, min(len(counters), 3),
+             lambda c: loket_card(c["name"], c["current"]))
+    else:
+        empty_state("Belum ada loket aktif.")
+
+
+# =========================================================
 # ROUTING
 # =========================================================
 init_db()
@@ -1145,7 +1304,10 @@ if mode == "visitor":
             placeholder="Masukkan nama lengkap",
             max_chars=40
         )
-        service = st.selectbox("Pilih Layanan", SERVICES)
+        service = st.selectbox(
+            "Pilih Layanan", SERVICES,
+            format_func=lambda s: f"{s} ({service_code(s)})"
+        )
         submitted = st.form_submit_button(
             "Ambil Nomor Antrean",
             type="primary",
@@ -1219,7 +1381,6 @@ else:
             label_visibility="collapsed"
         )
 
-        counters, waiting, serving, stats = get_state()
         show_flash()
 
         # Suara otomatis: berbunyi begitu antrean dipanggil.
@@ -1232,126 +1393,14 @@ else:
             )
 
         if menu == "Dashboard":
-            page_title("Dashboard", "Ringkasan aktivitas antrean hari ini.")
-
-            metric_row([
-                ("Total Pengunjung", stats["total"], "blue"),
-                ("Menunggu", stats["waiting"], "amber"),
-                ("Sedang Dilayani", stats["serving"], "green"),
-                ("Selesai", stats["completed"], "gray"),
-                ("Rata-rata Tunggu", f"{stats['avg_wait']} mnt" if stats["avg_wait"] is not None else "—", "blue"),
-            ])
-
-            section("Antrean yang Menunggu")
-            if waiting:
-                for i, ticket in enumerate(waiting[:10], start=1):
-                    queue_item(
-                        ticket["number"], ticket["visitor_name"], ticket["service"],
-                        ticket["created_at"][11:16], posisi=i
-                    )
-                if len(waiting) > 10:
-                    st.caption(f"+ {len(waiting) - 10} antrean lainnya")
-            else:
-                empty_state("Belum ada antrean yang menunggu.")
-
-            section("Status Loket")
-            if counters:
-                grid(counters, min(len(counters), 3),
-                     lambda c: loket_card(c["name"], c["current"]))
-            else:
-                empty_state("Belum ada loket aktif.")
-
+            page_title("Dashboard", "Ringkasan aktivitas antrean hari ini. Terbarui otomatis.")
+            admin_dashboard_live()
             st.caption("Layar untuk TV ruang tunggu: tambahkan ?mode=display di akhir alamat aplikasi.")
 
         elif menu == "Pemanggilan Antrean":
             page_title("Pemanggilan Antrean", "Panggil antrean berikutnya di setiap loket.")
             st.toggle("Putar suara otomatis di perangkat ini saat memanggil", value=True, key="voice_on")
-
-            section("Menunggu")
-            if waiting:
-                for i, ticket in enumerate(waiting[:8], start=1):
-                    queue_item(
-                        ticket["number"], ticket["visitor_name"], ticket["service"],
-                        ticket["created_at"][11:16], posisi=i
-                    )
-                if len(waiting) > 8:
-                    st.caption(f"+ {len(waiting) - 8} antrean lainnya")
-            else:
-                empty_state("Tidak ada antrean yang menunggu.")
-
-            section("Loket")
-            if not counters:
-                notice("warning", "Belum ada loket aktif.")
-
-            def render_call(counter):
-                current = counter["current"]
-                loket_card(counter["name"], current)
-
-                if current:
-                    if st.button(
-                        "Selesai",
-                        key=f"complete_{counter['id']}",
-                        type="primary",
-                        use_container_width=True
-                    ):
-                        try:
-                            complete_ticket(counter["id"])
-                            flash("success", "Antrean selesai dilayani.")
-                        except ValueError as e:
-                            flash("warning", str(e))
-                        st.rerun()
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        if st.button(
-                            "Panggil Ulang",
-                            key=f"recall_{counter['id']}",
-                            use_container_width=True
-                        ):
-                            try:
-                                row = recall_ticket(counter["id"])
-                                st.session_state["announce"] = {
-                                    "number": row["number"],
-                                    "visitor": row["visitor_name"],
-                                    "counter": row["counter_name"],
-                                    "force": True,
-                                }
-                            except ValueError as e:
-                                flash("warning", str(e))
-                            st.rerun()
-                    with c2:
-                        if st.button(
-                            "Lewati",
-                            key=f"skip_{counter['id']}",
-                            use_container_width=True,
-                            help="Pengunjung tidak hadir saat dipanggil."
-                        ):
-                            try:
-                                skip_ticket(counter["id"])
-                                flash("warning", "Nomor dilewati karena pengunjung tidak hadir.")
-                            except ValueError as e:
-                                flash("warning", str(e))
-                            st.rerun()
-                else:
-                    if st.button(
-                        "Panggil Antrean Berikutnya",
-                        key=f"call_{counter['id']}",
-                        type="primary",
-                        use_container_width=True,
-                        disabled=not waiting
-                    ):
-                        try:
-                            ticket = call_next(counter["id"])
-                            st.session_state["announce"] = {
-                                "number": ticket["number"],
-                                "visitor": ticket["visitor_name"],
-                                "counter": counter["name"],
-                            }
-                            flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}")
-                            st.rerun()
-                        except ValueError as e:
-                            notice("warning", str(e))
-
-            grid(counters, min(len(counters), 3), render_call)
+            admin_calling_live()
 
         elif menu == "Manajemen Loket":
             page_title("Manajemen Loket", "Tambahkan loket untuk melayani antrean.")
@@ -1374,12 +1423,7 @@ else:
                         except ValueError as e:
                             notice("error", str(e))
 
-            section("Daftar Loket")
-            if counters:
-                grid(counters, min(len(counters), 3),
-                     lambda c: loket_card(c["name"], c["current"]))
-            else:
-                empty_state("Belum ada loket aktif.")
+            admin_counters_live()
 
         elif menu == "Riwayat":
             page_title("Riwayat Antrean", "Antrean yang sudah selesai atau dilewati.")
