@@ -3,16 +3,34 @@ import sqlite3
 import hmac
 import html
 import json
-from datetime import datetime, date, timedelta, timezone
+import csv
+import io
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import pandas as pd
 import streamlit.components.v1 as components
 
 # =========================================================
-# KONFIGURASI
+# KONFIGURASI (ubah di sini untuk menyesuaikan instansi)
 # =========================================================
+APP_NAME = "QueueFlow"
+APP_TAGLINE = "Ambil nomor antrean, lalu tunggu panggilan."
+SERVICES = [
+    "Layanan Umum",
+    "Administrasi",
+    "Pembayaran",
+    "Konsultasi",
+    "Layanan Lainnya",
+]
+SPEAK_NAME = True          # True: pengumuman suara menyebut nama pengunjung
+TICKET_COOLDOWN_SEC = 15   # jeda minimal antar pengambilan nomor dari satu perangkat
+
+# Zona waktu WIB (UTC+7). Server Streamlit Cloud memakai UTC,
+# jadi waktu diset manual supaya jam dan tanggal tiket sesuai WIB.
+WIB = timezone(timedelta(hours=7))
+
 st.set_page_config(
-    page_title="QueueFlow",
+    page_title=APP_NAME,
     page_icon="🎫",
     layout="wide",
     initial_sidebar_state="collapsed"
@@ -20,9 +38,9 @@ st.set_page_config(
 
 DB_PATH = Path(__file__).with_name("queueflow.db")
 
-# Zona waktu WIB (UTC+7). Server Streamlit Cloud memakai UTC,
-# jadi waktu diset manual supaya jam dan tanggal tiket sesuai WIB.
-WIB = timezone(timedelta(hours=7))
+HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+         "Agustus", "September", "Oktober", "November", "Desember"]
 
 
 # =========================================================
@@ -56,6 +74,14 @@ def init_db():
             completed_at TEXT,
             counter_id INTEGER,
             FOREIGN KEY(counter_id) REFERENCES counters(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS announcements(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            number TEXT NOT NULL,
+            visitor_name TEXT NOT NULL,
+            counter_name TEXT NOT NULL,
+            created_at TEXT NOT NULL
         );
         """)
         if con.execute("SELECT COUNT(*) FROM counters").fetchone()[0] == 0:
@@ -104,6 +130,11 @@ def get_state():
             counter["current"] = dict(current) if current else None
 
         today_str = today().isoformat()
+        avg_wait = con.execute("""
+            SELECT AVG((julianday(called_at) - julianday(created_at)) * 1440)
+            FROM tickets
+            WHERE called_at IS NOT NULL AND substr(created_at,1,10)=?
+        """, (today_str,)).fetchone()[0]
         stats = {
             "total": con.execute(
                 "SELECT COUNT(*) FROM tickets WHERE substr(created_at,1,10)=?",
@@ -115,19 +146,20 @@ def get_state():
                 SELECT COUNT(*) FROM tickets
                 WHERE status='completed' AND substr(completed_at,1,10)=?
             """, (today_str,)).fetchone()[0],
+            "avg_wait": round(avg_wait) if avg_wait is not None else None,
         }
         return counters, waiting, serving, stats
 
 
 def get_ticket_status(number):
-    """Status satu tiket + jumlah antrean di depannya (untuk layar pengunjung)."""
+    """Status satu tiket + jumlah antrean di depannya."""
     with connect() as con:
         row = con.execute("""
             SELECT t.*, c.name AS counter_name
             FROM tickets t
             LEFT JOIN counters c ON c.id=t.counter_id
             WHERE t.number=?
-        """, (number,)).fetchone()
+        """, (str(number),)).fetchone()
         if not row:
             return None
         ticket = dict(row)
@@ -140,16 +172,16 @@ def get_ticket_status(number):
         return ticket
 
 
-def get_last_called():
-    """Tiket yang paling akhir dipanggil (untuk panel 'Sedang Dipanggil')."""
+def get_latest_announcement():
+    """Panggilan terakhir hari ini (untuk panel 'Sedang Dipanggil' dan layar TV)."""
     with connect() as con:
         row = con.execute("""
-            SELECT t.number, t.status, c.name AS counter_name
-            FROM tickets t
-            LEFT JOIN counters c ON c.id=t.counter_id
-            WHERE t.called_at IS NOT NULL
-            ORDER BY t.called_at DESC, t.id DESC LIMIT 1
-        """).fetchone()
+            SELECT a.id, a.number, a.visitor_name, a.counter_name, t.status
+            FROM announcements a
+            LEFT JOIN tickets t ON t.number=a.number
+            WHERE substr(a.created_at,1,10)=?
+            ORDER BY a.id DESC LIMIT 1
+        """, (today().isoformat(),)).fetchone()
         return dict(row) if row else None
 
 
@@ -194,7 +226,7 @@ def call_next(counter_id):
         if busy:
             raise ValueError("Selesaikan pengunjung yang sedang dilayani terlebih dahulu.")
 
-        # FIFO global: tiket dengan ID terkecil dipanggil lebih dahulu.
+        # Antrean berikutnya = tiket menunggu dengan nomor urut terkecil.
         ticket = con.execute("""
             SELECT * FROM tickets
             WHERE status='waiting'
@@ -209,11 +241,35 @@ def call_next(counter_id):
             SET status='serving', called_at=?, counter_id=?
             WHERE id=?
         """, (now(), counter_id, ticket["id"]))
+        con.execute("""
+            INSERT INTO announcements(number, visitor_name, counter_name, created_at)
+            VALUES(?,?,?,?)
+        """, (ticket["number"], ticket["visitor_name"], counter["name"], now()))
 
         return dict(ticket) | {"counter_name": counter["name"]}
 
 
-def complete_ticket(counter_id):
+def recall_ticket(counter_id):
+    """Panggil ulang pengunjung yang sedang dilayani di loket ini."""
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("""
+            SELECT t.number, t.visitor_name, c.name AS counter_name
+            FROM tickets t
+            JOIN counters c ON c.id=t.counter_id
+            WHERE t.counter_id=? AND t.status='serving'
+            ORDER BY t.called_at LIMIT 1
+        """, (counter_id,)).fetchone()
+        if not row:
+            raise ValueError("Tidak ada pengunjung yang sedang dilayani di loket ini.")
+        con.execute("""
+            INSERT INTO announcements(number, visitor_name, counter_name, created_at)
+            VALUES(?,?,?,?)
+        """, (row["number"], row["visitor_name"], row["counter_name"], now()))
+        return dict(row)
+
+
+def finish_ticket(counter_id, status):
     with connect() as con:
         con.execute("BEGIN IMMEDIATE")
         ticket = con.execute("""
@@ -226,41 +282,160 @@ def complete_ticket(counter_id):
             raise ValueError("Tidak ada pengunjung yang sedang dilayani di loket ini.")
 
         con.execute("""
-            UPDATE tickets SET status='completed', completed_at=?
+            UPDATE tickets SET status=?, completed_at=?
             WHERE id=?
-        """, (now(), ticket["id"]))
+        """, (status, now(), ticket["id"]))
         return dict(ticket)
+
+
+def complete_ticket(counter_id):
+    return finish_ticket(counter_id, "completed")
+
+
+def skip_ticket(counter_id):
+    """Pengunjung tidak hadir saat dipanggil."""
+    return finish_ticket(counter_id, "skipped")
 
 
 def get_history():
     with connect() as con:
         return [
             dict(r) for r in con.execute("""
-                SELECT t.number, t.visitor_name, t.service,
+                SELECT t.number, t.visitor_name, t.service, t.status,
                        c.name AS counter_name, t.created_at,
                        t.called_at, t.completed_at
                 FROM tickets t
                 LEFT JOIN counters c ON c.id=t.counter_id
-                WHERE t.status='completed'
+                WHERE t.status IN ('completed','skipped')
                 ORDER BY t.completed_at DESC
             """)
         ]
 
 
 # =========================================================
-# STYLE (tema putih-biru)
+# UTILITAS TEKS
+# =========================================================
+def _e(x):
+    """Escape teks dari pengguna agar aman dimasukkan ke HTML."""
+    return html.escape(str(x))
+
+
+def js_str(s):
+    """String aman untuk disisipkan ke dalam <script>."""
+    return json.dumps(s).replace("</", "<\\/")
+
+
+def short_no(number):
+    """Q20261203-012 -> 012"""
+    return str(number).split("-")[-1]
+
+
+def mask_name(name):
+    name = str(name).strip()
+    if len(name) <= 2:
+        return name[:1] + "•"
+    return name[0] + "•" * min(len(name) - 2, 6) + name[-1]
+
+
+def terbilang(n):
+    sat = ["nol", "satu", "dua", "tiga", "empat", "lima", "enam",
+           "tujuh", "delapan", "sembilan", "sepuluh", "sebelas"]
+    if n < 12:
+        return sat[n]
+    if n < 20:
+        return sat[n - 10] + " belas"
+    if n < 100:
+        return sat[n // 10] + " puluh" + ("" if n % 10 == 0 else " " + sat[n % 10])
+    if n < 200:
+        return "seratus" + ("" if n % 100 == 0 else " " + terbilang(n % 100))
+    if n < 1000:
+        return sat[n // 100] + " ratus" + ("" if n % 100 == 0 else " " + terbilang(n % 100))
+    return " ".join(sat[int(d)] for d in str(n))
+
+
+def spoken_text(number, name, counter):
+    try:
+        num = terbilang(int(short_no(number)))
+    except ValueError:
+        num = str(number)
+    who = f", atas nama {name}" if (SPEAK_NAME and name) else ""
+    return f"Nomor antrean {num}{who}. Silakan menuju {counter}."
+
+
+def fmt_tanggal(ts):
+    try:
+        d = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        return f"{d.day} {BULAN[d.month - 1]} {d.year}", d.strftime("%H:%M")
+    except (ValueError, TypeError):
+        return str(ts), ""
+
+
+def csv_safe(value):
+    """Cegah formula injection saat CSV dibuka di Excel."""
+    s = "" if value is None else str(value)
+    return "'" + s if s[:1] in ("=", "+", "-", "@") else s
+
+
+# =========================================================
+# TEMA (otomatis / terang / gelap)
+# =========================================================
+LIGHT = {
+    "bg": "#F4F8FF", "card": "#FFFFFF", "ink": "#0B2A5B", "muted": "#5B6B8C", "line": "#DCE6F7",
+    "btn": "#1D4ED8", "btn-hover": "#1E40AF", "blue": "#1D4ED8", "blue-soft": "#E8F0FF",
+    "green": "#15803D", "green-soft": "#E3F6EA", "amber": "#B45309", "amber-soft": "#FEF3DC",
+    "red": "#B91C1C", "red-soft": "#FDE8E8", "gray": "#5B6B8C", "gray-soft": "#EEF1F6",
+    "shadow": "rgba(29,78,216,.12)", "input": "#FFFFFF", "scheme": "light",
+}
+DARK = {
+    "bg": "#0A1020", "card": "#111B31", "ink": "#E8EEFB", "muted": "#98A8C8", "line": "#23324F",
+    "btn": "#3B66F0", "btn-hover": "#5B80F5", "blue": "#7FA2FF", "blue-soft": "rgba(127,162,255,.14)",
+    "green": "#4ADE80", "green-soft": "rgba(74,222,128,.14)", "amber": "#FBBF24", "amber-soft": "rgba(251,191,36,.14)",
+    "red": "#F87171", "red-soft": "rgba(248,113,113,.14)", "gray": "#98A8C8", "gray-soft": "rgba(152,168,200,.14)",
+    "shadow": "rgba(0,0,0,.40)", "input": "#0D1629", "scheme": "dark",
+}
+THEME_LABELS = {"Otomatis": "auto", "Terang": "light", "Gelap": "dark"}
+
+
+def _vars(p):
+    return "".join(f"--{k}:{v};" for k, v in p.items() if k != "scheme") + f"color-scheme:{p['scheme']};"
+
+
+def root_css(theme):
+    if theme == "dark":
+        return ":root{" + _vars(DARK) + "}"
+    if theme == "light":
+        return ":root{" + _vars(LIGHT) + "}"
+    return (":root{" + _vars(LIGHT) + "}"
+            "@media (prefers-color-scheme: dark){:root{" + _vars(DARK) + "}}")
+
+
+def get_theme():
+    label = st.session_state.get("theme_label")
+    if label in THEME_LABELS:
+        return THEME_LABELS[label]
+    t = st.query_params.get("theme", "auto")
+    return t if t in ("auto", "light", "dark") else "auto"
+
+
+def theme_picker():
+    keys = list(THEME_LABELS)
+    inverse = {v: k for k, v in THEME_LABELS.items()}
+    choice = st.radio(
+        "Tema", keys, index=keys.index(inverse[get_theme()]),
+        horizontal=True, key="theme_label", label_visibility="collapsed"
+    )
+    theme = THEME_LABELS.get(choice, "auto")
+    if st.query_params.get("theme", "auto") != theme:
+        st.query_params["theme"] = theme
+
+
+# =========================================================
+# STYLE
 # =========================================================
 CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-
-:root{
-  --bg:#F4F8FF; --card:#FFFFFF; --ink:#0B2A5B; --muted:#5B6B8C; --line:#DCE6F7;
-  --blue:#1D4ED8; --blue-dark:#1E40AF; --blue-soft:#E8F0FF;
-  --green:#15803D; --green-soft:#E3F6EA;
-  --amber:#B45309; --amber-soft:#FEF3DC;
-  --gray:#5B6B8C; --gray-soft:#EEF1F6;
-}
+__ROOT__
 
 /* ---------- Dasar ---------- */
 .stApp, .stApp p, .stApp label, .stApp li, .stApp h1, .stApp h2, .stApp h3,
@@ -273,79 +448,91 @@ CSS = """
 [data-testid="stToolbar"], #MainMenu, footer { display:none !important; }
 [data-testid="stHeader"] { background:transparent; }
 [data-testid="stHeaderActionElements"], [data-testid="stHeadingActionElements"] { display:none !important; }
-h1, h2, h3 { color:var(--ink); font-weight:800; letter-spacing:-0.02em; }
-.stApp p, .stApp label { color:var(--ink); }
+.stApp p, .stApp label, .stApp li, .stApp span { color:var(--ink); }
 [data-testid="stCaptionContainer"] p { color:var(--muted); }
 hr { border-color:var(--line) !important; }
-[data-testid="stAlert"] { border-radius:14px; }
-[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:14px; overflow:hidden; }
-[data-testid="stExpander"] details { background:var(--card); border:1px solid var(--line); border-radius:16px; }
+::placeholder { color:var(--muted) !important; opacity:.8 !important; }
 
 /* ---------- Header & judul ---------- */
 .qf-brand { display:flex; align-items:center; gap:.85rem; margin-bottom:.25rem; }
-.qf-logo { width:44px; height:44px; border-radius:12px; background:var(--blue); color:#fff;
+.qf-logo { width:44px; height:44px; border-radius:12px; background:var(--btn); color:#fff;
   display:flex; align-items:center; justify-content:center; font-weight:800; font-size:1.4rem;
-  box-shadow:0 6px 16px rgba(29,78,216,.28); }
+  box-shadow:0 6px 16px var(--shadow); }
 .qf-title { font-size:1.7rem; font-weight:800; letter-spacing:-0.03em; color:var(--ink); line-height:1.1; }
 .qf-sub { color:var(--muted); font-size:.95rem; margin:.1rem 0 1.4rem 0; }
 .qf-h1 { font-size:2rem; font-weight:800; letter-spacing:-0.03em; color:var(--ink); margin:1.2rem 0 .1rem; }
 .qf-section { font-size:1.2rem; font-weight:800; margin:1.8rem 0 .8rem; color:var(--ink); letter-spacing:-0.02em; }
+.qf-foot { margin-top:2.4rem; padding-top:1rem; border-top:1px solid var(--line); color:var(--muted); font-size:.8rem; }
 
-/* ---------- Form & input ---------- */
+/* ---------- Form, input, dropdown ---------- */
 [data-testid="stForm"] { background:var(--card); border:1px solid var(--line); border-radius:20px;
-  padding:1.4rem 1.4rem 1.1rem; box-shadow:0 8px 30px rgba(29,78,216,.07); }
+  padding:1.4rem 1.4rem 1.1rem; box-shadow:0 8px 30px var(--shadow); }
 [data-baseweb="input"] > div, [data-baseweb="base-input"], [data-baseweb="select"] > div {
-  background:#fff !important; border:1.5px solid var(--line) !important; border-radius:12px !important; }
+  background:var(--input) !important; border:1.5px solid var(--line) !important; border-radius:12px !important; }
 [data-baseweb="input"]:focus-within > div, [data-baseweb="select"]:focus-within > div {
-  border-color:var(--blue) !important; box-shadow:0 0 0 3px rgba(29,78,216,.15) !important; }
-input, textarea { color:var(--ink) !important; }
+  border-color:var(--blue) !important; box-shadow:0 0 0 3px var(--blue-soft) !important; }
+input, textarea { color:var(--ink) !important; background:transparent !important; }
+[data-baseweb="select"] div, [data-baseweb="select"] span { color:var(--ink) !important; }
+[data-baseweb="select"] svg, [data-baseweb="input"] svg { fill:var(--muted) !important; }
+[data-baseweb="popover"] > div, [data-baseweb="popover"] ul, [data-baseweb="menu"], [role="listbox"] {
+  background:var(--card) !important; border-radius:12px !important; }
+[data-baseweb="popover"] li, [role="option"] { background:transparent !important; color:var(--ink) !important; }
+[data-baseweb="popover"] li:hover, [role="option"]:hover, [role="option"][aria-selected="true"] {
+  background:var(--blue-soft) !important; }
 label p { font-weight:600; font-size:.9rem; }
 
 /* ---------- Tombol: primary = isi biru, secondary = outline ---------- */
 button[data-testid^="stBaseButton-primary"], button[kind="primary"], button[kind="primaryFormSubmit"] {
-  background:var(--blue); border:1.5px solid var(--blue); border-radius:12px; padding:.65rem 1.3rem;
-  box-shadow:0 4px 14px rgba(29,78,216,.25);
+  background:var(--btn); border:1.5px solid var(--btn); border-radius:12px; padding:.65rem 1.3rem;
+  box-shadow:0 4px 14px var(--shadow);
   transition:transform .15s ease, box-shadow .15s ease, background .15s ease; }
 button[data-testid^="stBaseButton-primary"] p, button[kind="primary"] p, button[kind="primaryFormSubmit"] p {
   color:#fff !important; font-weight:700; }
 button[data-testid^="stBaseButton-primary"]:hover, button[kind="primary"]:hover, button[kind="primaryFormSubmit"]:hover {
-  background:var(--blue-dark); border-color:var(--blue-dark); transform:translateY(-2px);
-  box-shadow:0 10px 22px rgba(29,78,216,.32); }
-
+  background:var(--btn-hover); border-color:var(--btn-hover); transform:translateY(-2px);
+  box-shadow:0 10px 22px var(--shadow); }
 button[data-testid^="stBaseButton-secondary"], button[kind="secondary"], button[kind="secondaryFormSubmit"] {
-  background:#fff; border:1.5px solid var(--line); border-radius:12px; padding:.65rem 1.3rem;
+  background:var(--card); border:1.5px solid var(--line); border-radius:12px; padding:.65rem 1.3rem;
   transition:transform .15s ease, box-shadow .15s ease, border-color .15s ease, background .15s ease; }
 button[data-testid^="stBaseButton-secondary"] p, button[kind="secondary"] p, button[kind="secondaryFormSubmit"] p {
   color:var(--blue) !important; font-weight:700; }
 button[data-testid^="stBaseButton-secondary"]:hover, button[kind="secondary"]:hover, button[kind="secondaryFormSubmit"]:hover {
-  background:var(--blue-soft); border-color:var(--blue); transform:translateY(-2px);
-  box-shadow:0 8px 18px rgba(29,78,216,.15); }
+  background:var(--blue-soft); border-color:var(--blue); transform:translateY(-2px); box-shadow:0 8px 18px var(--shadow); }
 button:active { transform:translateY(0) !important; }
+button:disabled { opacity:.45 !important; cursor:not-allowed !important; transform:none !important; box-shadow:none !important; }
 
-/* ---------- Navigasi admin (radio horizontal jadi pil) ---------- */
+/* ---------- Radio jadi pil (navigasi admin & pilihan tema) ---------- */
 [data-testid="stRadio"] [role="radiogroup"] { gap:.5rem; flex-wrap:wrap; }
-[data-testid="stRadio"] label { background:#fff; border:1.5px solid var(--line); border-radius:999px;
+[data-testid="stRadio"] label { background:var(--card); border:1.5px solid var(--line); border-radius:999px;
   padding:.4rem 1.1rem; margin:0; cursor:pointer; transition:all .15s ease; }
 [data-testid="stRadio"] label:has(> div:nth-of-type(2)) > div:first-of-type { display:none; }
 [data-testid="stRadio"] label:hover { border-color:var(--blue); background:var(--blue-soft); }
 [data-testid="stRadio"] label p { font-weight:700; color:var(--ink); }
-[data-testid="stRadio"] label:has(input:checked) { background:var(--blue); border-color:var(--blue); }
+[data-testid="stRadio"] label:has(input:checked) { background:var(--btn); border-color:var(--btn); }
 [data-testid="stRadio"] label:has(input:checked) p { color:#fff !important; }
 
+/* ---------- Notifikasi ---------- */
+.qf-notice { border-radius:14px; padding:.8rem 1rem; margin:.6rem 0; font-weight:600; font-size:.92rem;
+  border-left:4px solid currentColor; }
+.qf-notice.success { background:var(--green-soft); color:var(--green); }
+.qf-notice.warning { background:var(--amber-soft); color:var(--amber); }
+.qf-notice.error { background:var(--red-soft); color:var(--red); }
+.qf-notice.info { background:var(--blue-soft); color:var(--blue); }
+
 /* ---------- Kartu tiket ---------- */
-.qf-ticket { max-width:460px; margin:1.6rem auto 0; background:#fff; border:1px solid var(--line);
-  border-radius:22px; overflow:hidden; box-shadow:0 14px 40px rgba(29,78,216,.15); }
-.qf-ticket-top { background:var(--blue); color:#fff; text-align:center; padding:1.5rem 1rem 1.6rem; }
-.qf-ticket-label { font-size:.72rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase; opacity:.85; color:#fff; }
-.qf-ticket-number { font-size:clamp(1.7rem, 7vw, 2.5rem); font-weight:800; letter-spacing:.02em;
-  font-variant-numeric:tabular-nums; margin-top:.35rem; color:#fff; }
+.qf-ticket { max-width:460px; margin:1.6rem auto 0; background:var(--card); border:1px solid var(--line);
+  border-radius:22px; overflow:hidden; box-shadow:0 14px 40px var(--shadow); }
+.qf-ticket-top { background:var(--btn); text-align:center; padding:1.5rem 1rem 1.5rem; }
+.qf-ticket-label { font-size:.72rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; opacity:.85; color:#fff !important; }
+.qf-ticket-number { font-size:clamp(3.2rem, 16vw, 4.6rem); font-weight:800; letter-spacing:-.02em; line-height:1.05;
+  font-variant-numeric:tabular-nums; margin-top:.2rem; color:#fff !important; }
+.qf-ticket-code { font-size:.8rem; letter-spacing:.08em; opacity:.8; color:#fff !important; font-variant-numeric:tabular-nums; }
 .qf-ticket-cut { position:relative; border-top:2px dashed var(--line); }
 .qf-ticket-cut::before, .qf-ticket-cut::after { content:""; position:absolute; top:-12px; width:22px; height:22px;
   border-radius:50%; background:var(--bg); border:1px solid var(--line); }
 .qf-ticket-cut::before { left:-12px; } .qf-ticket-cut::after { right:-12px; }
 .qf-ticket-info { display:grid; grid-template-columns:repeat(3,1fr); gap:.8rem; padding:1.3rem 1.4rem .6rem; }
-.qf-ticket-info span { display:block; font-size:.68rem; font-weight:700; letter-spacing:.08em;
-  text-transform:uppercase; color:var(--muted); }
+.qf-ticket-info span { display:block; font-size:.68rem; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
 .qf-ticket-info b { display:block; font-size:.95rem; margin-top:.15rem; color:var(--ink); word-break:break-word; }
 .qf-ticket-note { text-align:center; color:var(--muted); font-size:.85rem; padding:.5rem 1rem 1.4rem; }
 .qf-ticket-note .qf-badge { margin-bottom:.45rem; }
@@ -353,24 +540,25 @@ button:active { transform:translateY(0) !important; }
 /* ---------- Panel "Sedang dipanggil" ---------- */
 .qf-now { background:var(--card); border:1px solid var(--line); border-radius:20px; padding:1.2rem 1.4rem;
   display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;
-  box-shadow:0 8px 30px rgba(29,78,216,.07); margin-bottom:.4rem; }
+  box-shadow:0 8px 30px var(--shadow); margin-bottom:.4rem; }
 .qf-now-label { font-size:.72rem; font-weight:700; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); }
-.qf-now-number { font-size:2rem; font-weight:800; color:var(--blue); font-variant-numeric:tabular-nums; letter-spacing:-0.01em; }
+.qf-now-number { font-size:2.6rem; font-weight:800; line-height:1.1; color:var(--blue); font-variant-numeric:tabular-nums; letter-spacing:-0.02em; }
+.qf-now-code { font-size:.75rem; color:var(--muted); font-variant-numeric:tabular-nums; }
 .qf-now-loket { background:var(--blue-soft); color:var(--blue); font-weight:700; padding:.5rem 1rem; border-radius:999px; }
-.qf-now-empty .qf-now-number { color:#9AA9C4; }
+.qf-now-empty .qf-now-number { color:var(--muted); opacity:.6; }
 .qf-dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--green);
   margin-right:.5rem; animation:qf-pulse 1.6s infinite; }
-@keyframes qf-pulse { 0%{box-shadow:0 0 0 0 rgba(21,128,61,.5);} 70%{box-shadow:0 0 0 9px rgba(21,128,61,0);} 100%{box-shadow:0 0 0 0 rgba(21,128,61,0);} }
+@keyframes qf-pulse { 0%{box-shadow:0 0 0 0 rgba(34,160,90,.5);} 70%{box-shadow:0 0 0 9px rgba(34,160,90,0);} 100%{box-shadow:0 0 0 0 rgba(34,160,90,0);} }
 
 /* ---------- Metrik ---------- */
 .qf-metrics { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px,1fr)); gap:.9rem; margin:.6rem 0 .4rem; }
 .qf-metric { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:1rem 1.1rem;
-  border-left:5px solid var(--blue); box-shadow:0 4px 16px rgba(29,78,216,.05); }
+  border-left:5px solid var(--blue); box-shadow:0 4px 16px var(--shadow); }
 .qf-metric span { display:block; font-size:.78rem; font-weight:600; color:var(--muted); }
 .qf-metric b { display:block; font-size:2rem; font-weight:800; line-height:1.15; margin-top:.15rem;
   font-variant-numeric:tabular-nums; color:var(--ink); }
-.qf-metric.green { border-left-color:var(--green); } .qf-metric.amber { border-left-color:#D97706; }
-.qf-metric.gray { border-left-color:#94A3B8; }
+.qf-metric.green { border-left-color:var(--green); } .qf-metric.amber { border-left-color:var(--amber); }
+.qf-metric.gray { border-left-color:var(--gray); }
 
 /* ---------- Badge, baris antrean, kartu loket ---------- */
 .qf-badge { display:inline-block; font-size:.75rem; font-weight:700; padding:.28rem .7rem; border-radius:999px; }
@@ -378,44 +566,78 @@ button:active { transform:translateY(0) !important; }
 .qf-badge.amber { background:var(--amber-soft); color:var(--amber); }
 .qf-badge.gray  { background:var(--gray-soft);  color:var(--gray); }
 .qf-badge.blue  { background:var(--blue-soft);  color:var(--blue); }
+.qf-badge.red   { background:var(--red-soft);   color:var(--red); }
 
 .qf-item { display:flex; align-items:center; gap:1rem; background:var(--card); border:1px solid var(--line);
   border-radius:16px; padding:.9rem 1.1rem; margin-bottom:.6rem; transition:transform .15s ease, box-shadow .15s ease; }
-.qf-item:hover { transform:translateY(-2px); box-shadow:0 8px 20px rgba(29,78,216,.10); }
+.qf-item:hover { transform:translateY(-2px); box-shadow:0 8px 20px var(--shadow); }
 .qf-item-num { font-size:1.1rem; font-weight:800; color:var(--blue); font-variant-numeric:tabular-nums; min-width:150px; }
 .qf-item-meta { flex:1; }
 .qf-item-meta b { display:block; color:var(--ink); }
 .qf-item-meta span { font-size:.8rem; color:var(--muted); }
 .qf-item-pos { background:var(--blue-soft); color:var(--blue); font-weight:800; border-radius:10px; padding:.3rem .65rem; font-size:.85rem; }
 .qf-empty { text-align:center; color:var(--muted); padding:1.6rem 1rem; border:1.5px dashed var(--line);
-  border-radius:16px; background:rgba(255,255,255,.6); }
+  border-radius:16px; background:var(--card); opacity:.9; }
 
 .qf-loket { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:1.1rem 1.2rem;
-  box-shadow:0 4px 16px rgba(29,78,216,.05); margin-bottom:.6rem; }
+  box-shadow:0 4px 16px var(--shadow); margin-bottom:.6rem; }
 .qf-loket-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:.7rem; }
 .qf-loket-name { font-size:1.15rem; font-weight:800; color:var(--ink); }
 .qf-loket-body { font-size:.9rem; color:var(--muted); min-height:1.4rem; line-height:1.5; }
 .qf-loket-body b { color:var(--ink); font-size:1.05rem; }
+
+/* ---------- Tabel riwayat ---------- */
+.qf-table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:14px; background:var(--card); margin-bottom:.8rem; }
+.qf-table { width:100%; border-collapse:collapse; font-size:.88rem; }
+.qf-table th { text-align:left; font-size:.7rem; letter-spacing:.07em; text-transform:uppercase; color:var(--muted);
+  padding:.75rem .9rem; border-bottom:1px solid var(--line); white-space:nowrap; }
+.qf-table td { padding:.65rem .9rem; border-bottom:1px solid var(--line); color:var(--ink); white-space:nowrap; }
+.qf-table tr:last-child td { border-bottom:0; }
+.qf-table tbody tr:hover td { background:var(--blue-soft); }
+
+/* ---------- Layar antrean (TV) ---------- */
+.qf-clock { text-align:right; color:var(--muted); font-weight:600; margin-bottom:.8rem; font-variant-numeric:tabular-nums; }
+.qf-disp { display:grid; grid-template-columns:2fr 1fr; gap:1.1rem; }
+@media (max-width:820px) { .qf-disp { grid-template-columns:1fr; } }
+.qf-disp-main { background:var(--btn); border-radius:28px; padding:2.2rem 2rem; text-align:center; box-shadow:0 18px 50px var(--shadow); }
+.qf-disp-main * { color:#fff !important; }
+.qf-disp-label { letter-spacing:.2em; font-size:.9rem; font-weight:700; opacity:.85; text-transform:uppercase; }
+.qf-disp-num { font-size:clamp(4.5rem, 15vw, 10rem); font-weight:800; line-height:1; letter-spacing:-.03em;
+  font-variant-numeric:tabular-nums; margin:.4rem 0; }
+.qf-disp-loket { display:inline-block; background:rgba(255,255,255,.18); padding:.5rem 1.5rem; border-radius:999px; font-weight:700; font-size:1.5rem; }
+.qf-disp-code { opacity:.7; font-size:.9rem; margin-top:.9rem; }
+.qf-disp-side { background:var(--card); border:1px solid var(--line); border-radius:28px; padding:1.5rem; }
+.qf-side-title { font-size:.75rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); margin-bottom:.8rem; }
+.qf-chips { display:flex; flex-wrap:wrap; gap:.5rem; margin-bottom:1rem; }
+.qf-chip { background:var(--blue-soft); color:var(--blue); font-weight:800; border-radius:12px; padding:.4rem .85rem;
+  font-variant-numeric:tabular-nums; font-size:1.2rem; }
+.qf-side-count { color:var(--muted); font-size:.9rem; }
+.qf-dl-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px,1fr)); gap:.9rem; margin-top:1.1rem; }
+.qf-dl { background:var(--card); border:1px solid var(--line); border-radius:20px; padding:1.1rem 1.3rem; }
+.qf-dl-name { font-weight:700; color:var(--muted); font-size:.95rem; }
+.qf-dl-num { font-size:2.6rem; font-weight:800; color:var(--blue); font-variant-numeric:tabular-nums; line-height:1.15; }
+.qf-dl-idle { font-size:1.1rem; font-weight:700; color:var(--green); padding:.8rem 0; }
 </style>
 """
 
 
 def inject_css(max_width="1100px"):
-    st.markdown(CSS.replace("__MAXW__", max_width), unsafe_allow_html=True)
+    st.markdown(
+        CSS.replace("__ROOT__", root_css(get_theme())).replace("__MAXW__", max_width),
+        unsafe_allow_html=True
+    )
 
 
-def _e(x):
-    """Escape teks dari pengguna agar aman dimasukkan ke HTML."""
-    return html.escape(str(x))
-
-
+# =========================================================
+# KOMPONEN TAMPILAN
+# =========================================================
 def _md(h):
     st.markdown(h, unsafe_allow_html=True)
 
 
-def app_header(title="QueueFlow", subtitle=""):
+def app_header(title=APP_NAME, subtitle=""):
     _md(
-        f'<div class="qf-brand"><div class="qf-logo">Q</div>'
+        f'<div class="qf-brand"><div class="qf-logo">{_e(title[:1])}</div>'
         f'<div class="qf-title">{_e(title)}</div></div>'
         f'<div class="qf-sub">{_e(subtitle)}</div>'
     )
@@ -429,6 +651,10 @@ def section(text):
     _md(f'<div class="qf-section">{_e(text)}</div>')
 
 
+def notice(kind, message):
+    _md(f'<div class="qf-notice {_e(kind)}">{_e(message)}</div>')
+
+
 def badge(text, warna="blue"):
     return f'<span class="qf-badge {_e(warna)}">{_e(text)}</span>'
 
@@ -439,7 +665,8 @@ def ticket_card(nomor, nama, layanan, waktu="", status_html="", catatan=""):
     _md(
         '<div class="qf-ticket">'
         '<div class="qf-ticket-top"><div class="qf-ticket-label">Nomor Antrean Anda</div>'
-        f'<div class="qf-ticket-number">{_e(nomor)}</div></div>'
+        f'<div class="qf-ticket-number">{_e(short_no(nomor))}</div>'
+        f'<div class="qf-ticket-code">{_e(nomor)}</div></div>'
         '<div class="qf-ticket-cut"></div>'
         f'<div class="qf-ticket-info"><div><span>Nama</span><b>{_e(nama)}</b></div>'
         f'<div><span>Layanan</span><b>{_e(layanan)}</b></div>{waktu_html}</div>'
@@ -453,7 +680,8 @@ def now_serving(nomor=None, loket=None, aktif=True):
         dot = '<span class="qf-dot"></span>' if aktif else ""
         _md(
             f'<div class="qf-now"><div><div class="qf-now-label">{dot}{label}</div>'
-            f'<div class="qf-now-number">{_e(nomor)}</div></div>'
+            f'<div class="qf-now-number">{_e(short_no(nomor))}</div>'
+            f'<div class="qf-now-code">{_e(nomor)}</div></div>'
             f'<div class="qf-now-loket">{_e(loket or "")}</div></div>'
         )
     else:
@@ -485,11 +713,8 @@ def empty_state(text):
     _md(f'<div class="qf-empty">{_e(text)}</div>')
 
 
-def loket_card(nama, current=None, tutup=False):
-    if tutup:
-        warna, label = "gray", "Tutup"
-        body = "—"
-    elif current:
+def loket_card(nama, current=None):
+    if current:
         warna, label = "amber", "Sedang melayani"
         body = (
             f'<b>{_e(current["number"])}</b><br>{_e(current["visitor_name"])}'
@@ -504,6 +729,14 @@ def loket_card(nama, current=None, tutup=False):
     )
 
 
+def html_table(headers, rows):
+    head = "".join(f"<th>{_e(h)}</th>" for h in headers)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{_e(c)}</td>" for c in row) + "</tr>" for row in rows
+    )
+    _md(f'<div class="qf-table-wrap"><table class="qf-table"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+
+
 def flash(kind, message):
     """Simpan pesan agar tetap tampil setelah st.rerun()."""
     st.session_state["flash"] = (kind, message)
@@ -512,8 +745,7 @@ def flash(kind, message):
 def show_flash():
     item = st.session_state.pop("flash", None)
     if item:
-        kind, message = item
-        {"success": st.success, "warning": st.warning, "error": st.error}.get(kind, st.info)(message)
+        notice(*item)
 
 
 def grid(items, per_row, render):
@@ -526,42 +758,166 @@ def grid(items, per_row, render):
                 render(item)
 
 
-# =========================================================
-# PENGUMUMAN SUARA
-# =========================================================
-_DIGITS = ["nol", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan"]
-
-
-def announce(number, visitor, counter):
-    suffix = str(number).split("-")[-1]
-    spoken_number = "Q " + " ".join(_DIGITS[int(d)] for d in suffix if d.isdigit())
-    spoken_text = (
-        f"Nomor antrean {spoken_number}, atas nama {visitor}. "
-        f"Silakan menuju {counter}."
-    )
-    js_text = json.dumps(spoken_text).replace("</", "<\\/")
-    page = f"""
-    <div style="padding:4px 0">
-      <button id="speak" style="background:#1D4ED8;color:#fff;border:0;padding:11px 18px;
-        border-radius:12px;cursor:pointer;font-weight:700;font-family:system-ui,sans-serif;
-        box-shadow:0 4px 14px rgba(29,78,216,.25)">
-        Putar pengumuman suara
-      </button>
-    </div>
-    <script>
-      document.getElementById('speak').addEventListener('click', function () {{
-        var u = new SpeechSynthesisUtterance({js_text});
-        u.lang = 'id-ID';
-        speechSynthesis.cancel();
-        speechSynthesis.speak(u);
-      }});
-    </script>
-    """
-    components.html(page, height=62)
+def render_footer():
+    _md('<div class="qf-foot">Tampilan</div>')
+    theme_picker()
 
 
 # =========================================================
-# BAGIAN LIVE (refresh otomatis tiap 5 detik jika didukung)
+# SUARA & CETAK (komponen JavaScript)
+# =========================================================
+SPEAK_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
+__ROOT__
+html,body{margin:0;background:transparent;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink)}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  background:var(--card);border:1px solid var(--line);border-radius:16px;padding:9px 14px}
+.t{font-size:.68rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.n{font-size:1rem;font-weight:800;color:var(--ink)}
+.r{display:flex;align-items:center;gap:12px}
+.st{font-size:.8rem;color:var(--muted)}
+button{background:var(--card);color:var(--blue);border:1.5px solid var(--line);border-radius:10px;padding:7px 14px;
+  font-weight:700;cursor:pointer;transition:all .15s ease}
+button:hover{background:var(--blue-soft);border-color:var(--blue);transform:translateY(-1px)}
+</style></head><body>__BAR__<script>
+(function () {
+  var TEXT = __TEXT__;
+  var statusEl = document.getElementById('st');
+  function setStatus(s) { if (statusEl) statusEl.textContent = s; }
+  var P = window;
+  try { if (window.parent && window.parent.speechSynthesis) P = window.parent; } catch (e) {}
+  var synth = P.speechSynthesis, UT = P.SpeechSynthesisUtterance;
+
+  function chime() {
+    try {
+      var AC = P.AudioContext || P.webkitAudioContext;
+      if (!AC) return;
+      var ctx = new AC();
+      if (ctx.resume) ctx.resume();
+      [[880, 0], [659, 0.42]].forEach(function (n) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = 'sine'; o.frequency.value = n[0];
+        o.connect(g); g.connect(ctx.destination);
+        var t = ctx.currentTime + n[1];
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.25, t + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.7);
+        o.start(t); o.stop(t + 0.75);
+      });
+      setTimeout(function () { try { ctx.close(); } catch (e) {} }, 1600);
+    } catch (e) {}
+  }
+
+  function say() {
+    if (!synth || !UT) { setStatus('Browser tidak mendukung suara'); return; }
+    synth.cancel();
+    setTimeout(function () {
+      var voice = null;
+      try {
+        var vs = synth.getVoices() || [];
+        for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) { voice = vs[i]; break; } }
+      } catch (e) {}
+      for (var k = 0; k < 2; k++) {
+        var u = new UT(TEXT);
+        u.lang = 'id-ID'; u.rate = 0.92;
+        if (voice) u.voice = voice;
+        u.onstart = function () { setStatus('Suara diputar'); };
+        u.onend = function () { setStatus('Selesai diputar'); };
+        u.onerror = function (e) {
+          if (e && e.error === 'not-allowed') setStatus('Browser memblokir suara. Klik Putar ulang.');
+        };
+        synth.speak(u);
+      }
+    }, 80);
+  }
+
+  function play() { chime(); setTimeout(say, 950); }
+  var btn = document.getElementById('re');
+  if (btn) btn.addEventListener('click', function () { setStatus('Memutar…'); play(); });
+  play();
+})();
+</script></body></html>"""
+
+
+def speak_component(text, title, visible=True):
+    """Bunyi 'ding-dong' lalu pengumuman suara (2x). Berjalan otomatis saat komponen muncul."""
+    bar = ""
+    if visible:
+        bar = (
+            '<div class="bar"><div><div class="t">Sedang memanggil</div>'
+            f'<div class="n">{_e(title)}</div></div>'
+            '<div class="r"><span id="st" class="st">Memutar suara…</span>'
+            '<button id="re">Putar ulang</button></div></div>'
+        )
+    page = (SPEAK_TMPL
+            .replace("__ROOT__", root_css(get_theme()))
+            .replace("__BAR__", bar)
+            .replace("__TEXT__", js_str(text)))
+    components.html(page, height=64 if visible else 0)
+
+
+PRINT_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
+__ROOT__
+html,body{margin:0;background:transparent;font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.wrap{max-width:460px;margin:0 auto;padding:4px 2px}
+button{width:100%;background:var(--card);color:var(--blue);border:1.5px solid var(--line);border-radius:12px;
+  padding:12px 16px;font-weight:700;font-size:.95rem;cursor:pointer;transition:all .15s ease}
+button:hover{background:var(--blue-soft);border-color:var(--blue);transform:translateY(-2px)}
+</style></head><body><div class="wrap"><button id="p">Cetak Tiket</button></div><script>
+(function () {
+  var RECEIPT = __RECEIPT__;
+  document.getElementById('p').addEventListener('click', function () {
+    var f = document.createElement('iframe');
+    f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+    document.body.appendChild(f);
+    var d = f.contentWindow.document;
+    d.open(); d.write(RECEIPT); d.close();
+    setTimeout(function () {
+      try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) {}
+      setTimeout(function () { if (f.parentNode) f.parentNode.removeChild(f); }, 2000);
+    }, 300);
+  });
+})();
+</script></body></html>"""
+
+
+def receipt_html(number, name, service, created_at):
+    tanggal, jam = fmt_tanggal(created_at)
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Tiket {_e(number)}</title><style>
+@page {{ size: 80mm auto; margin: 0; }}
+body {{ margin:0; padding:6mm 5mm; width:70mm; font-family:Arial,Helvetica,sans-serif; color:#000; text-align:center; }}
+.brand {{ font-size:15pt; font-weight:800; letter-spacing:.5px; }}
+.line {{ border-top:1.5px dashed #000; margin:4mm 0; }}
+.lbl {{ font-size:8pt; letter-spacing:2px; text-transform:uppercase; }}
+.big {{ font-size:48pt; font-weight:800; line-height:1.05; margin:2mm 0 1mm; }}
+.code {{ font-size:9.5pt; letter-spacing:1px; }}
+.row {{ display:flex; justify-content:space-between; font-size:9.5pt; margin:1.4mm 0; text-align:left; gap:4mm; }}
+.row b {{ text-align:right; word-break:break-word; }}
+.foot {{ font-size:8.5pt; line-height:1.45; margin-top:1mm; }}
+</style></head><body>
+<div class="brand">{_e(APP_NAME)}</div>
+<div class="line"></div>
+<div class="lbl">Nomor Antrean</div>
+<div class="big">{_e(short_no(number))}</div>
+<div class="code">{_e(number)}</div>
+<div class="line"></div>
+<div class="row"><span>Nama</span><b>{_e(name)}</b></div>
+<div class="row"><span>Layanan</span><b>{_e(service)}</b></div>
+<div class="row"><span>Tanggal</span><b>{_e(tanggal)}</b></div>
+<div class="row"><span>Pukul</span><b>{_e(jam)}</b></div>
+<div class="line"></div>
+<div class="foot">Mohon menunggu hingga nomor Anda dipanggil.<br>Simpan tiket ini sampai layanan selesai.</div>
+</body></html>"""
+
+
+def print_button(number, name, service, created_at):
+    page = (PRINT_TMPL
+            .replace("__ROOT__", root_css(get_theme()))
+            .replace("__RECEIPT__", js_str(receipt_html(number, name, service, created_at))))
+    components.html(page, height=60)
+
+
+# =========================================================
+# BAGIAN LIVE (refresh otomatis jika didukung Streamlit)
 # =========================================================
 def live(run_every=5):
     def decorator(fn):
@@ -574,9 +930,20 @@ def live(run_every=5):
     return decorator
 
 
+def visitor_ticket_ref():
+    """Tiket yang sedang dipantau: dari sesi (baru diambil) atau dari ?t= di alamat."""
+    saved = st.session_state.get("visitor_last_ticket")
+    if saved:
+        return saved["number"], saved["name"], True
+    number = st.query_params.get("t")
+    if number:
+        return str(number), None, False
+    return None, None, False
+
+
 @live(5)
 def live_now_serving():
-    last = get_last_called()
+    last = get_latest_announcement()
     if last:
         now_serving(last["number"], last["counter_name"], aktif=(last["status"] == "serving"))
     else:
@@ -585,12 +952,14 @@ def live_now_serving():
 
 @live(5)
 def live_ticket():
-    saved = st.session_state.get("visitor_last_ticket")
-    if not saved:
+    number, saved_name, is_owner = visitor_ticket_ref()
+    if not number:
         return
-    info = get_ticket_status(saved["number"])
+    info = get_ticket_status(number)
     if info is None:
+        notice("warning", "Nomor antrean tidak ditemukan.")
         return
+    name = saved_name if (is_owner and saved_name) else mask_name(info["visitor_name"])
 
     if info["status"] == "serving":
         status_html = badge(f"Dipanggil — silakan menuju {info['counter_name']}", "green")
@@ -598,6 +967,9 @@ def live_ticket():
     elif info["status"] == "completed":
         status_html = badge("Selesai dilayani", "gray")
         catatan = "Terima kasih telah menggunakan layanan kami."
+    elif info["status"] == "skipped":
+        status_html = badge("Nomor dilewati", "red")
+        catatan = "Anda tidak hadir saat dipanggil. Silakan ambil nomor baru."
     elif info["ahead"] == 0:
         status_html = badge("Giliran Anda berikutnya", "amber")
         catatan = "Mohon bersiap, nomor Anda akan segera dipanggil."
@@ -606,16 +978,86 @@ def live_ticket():
         catatan = "Mohon tunggu hingga nomor Anda dipanggil."
 
     ticket_card(
-        saved["number"], saved["name"], saved["service"],
+        info["number"], name, info["service"],
         waktu=info["created_at"][11:16],
         status_html=status_html, catatan=catatan
     )
+
+
+def render_print_button():
+    number, saved_name, is_owner = visitor_ticket_ref()
+    if not number:
+        return
+    info = get_ticket_status(number)
+    if info is None or info["status"] not in ("waiting", "serving"):
+        return
+    name = saved_name if (is_owner and saved_name) else mask_name(info["visitor_name"])
+    print_button(info["number"], name, info["service"], info["created_at"])
+
+
+@live(4)
+def live_display():
+    counters, waiting, serving, stats = get_state()
+    ann = get_latest_announcement()
+    t = datetime.now(WIB)
+    _md(
+        f'<div class="qf-clock">{HARI[t.weekday()]}, {t.day} {BULAN[t.month - 1]} {t.year} · {t.strftime("%H:%M")}</div>'
+    )
+
+    if ann:
+        aktif = ann["status"] == "serving"
+        label = "Sedang Dipanggil" if aktif else "Terakhir Dipanggil"
+        main = (
+            f'<div class="qf-disp-label">{label}</div>'
+            f'<div class="qf-disp-num">{_e(short_no(ann["number"]))}</div>'
+            f'<div class="qf-disp-loket">{_e(ann["counter_name"])}</div>'
+            f'<div class="qf-disp-code">{_e(ann["number"])}</div>'
+        )
+    else:
+        main = (
+            '<div class="qf-disp-label">Sedang Dipanggil</div>'
+            '<div class="qf-disp-num">—</div>'
+            '<div class="qf-disp-code">Belum ada panggilan</div>'
+        )
+
+    chips = "".join(f'<div class="qf-chip">{_e(short_no(w["number"]))}</div>' for w in waiting[:8])
+    if not chips:
+        chips = '<div class="qf-side-count">Tidak ada antrean menunggu.</div>'
+    count_line = f'<div class="qf-side-count">{len(waiting)} antrean menunggu</div>' if waiting else ""
+
+    lokets = ""
+    for c in counters:
+        cur = c["current"]
+        if cur:
+            inner = f'<div class="qf-dl-num">{_e(short_no(cur["number"]))}</div>'
+        else:
+            inner = '<div class="qf-dl-idle">Tersedia</div>'
+        lokets += f'<div class="qf-dl"><div class="qf-dl-name">{_e(c["name"])}</div>{inner}</div>'
+
+    _md(
+        f'<div class="qf-disp"><div class="qf-disp-main">{main}</div>'
+        f'<div class="qf-disp-side"><div class="qf-side-title">Antrean berikutnya</div>'
+        f'<div class="qf-chips">{chips}</div>{count_line}</div></div>'
+        f'<div class="qf-dl-grid">{lokets}</div>'
+    )
+
+    # Suara otomatis di layar TV: hanya jika diaktifkan dan ada panggilan baru.
+    if st.session_state.get("display_sound") and ann:
+        seen = st.session_state.get("display_seen", ann["id"])
+        if ann["id"] != seen:
+            st.session_state["display_seen"] = ann["id"]
+            speak_component(
+                spoken_text(ann["number"], ann["visitor_name"], ann["counter_name"]),
+                f'{ann["number"]} → {ann["counter_name"]}',
+                visible=False
+            )
 
 
 # =========================================================
 # AUTHENTICATION
 # =========================================================
 def get_admin_credentials():
+    # Diatur lewat Streamlit Secrets: ADMIN_USERNAME dan ADMIN_PASSWORD.
     try:
         username = st.secrets["ADMIN_USERNAME"]
         password = st.secrets["ADMIN_PASSWORD"]
@@ -629,7 +1071,7 @@ def admin_is_logged_in():
 
 
 def admin_login():
-    page_title("Login Admin", "Masuk untuk mengakses pengelolaan antrean QueueFlow.")
+    page_title("Login Admin", "Masuk untuk mengelola antrean.")
 
     with st.form("admin_login_form"):
         username = st.text_input("Username", placeholder="Masukkan username admin")
@@ -639,7 +1081,7 @@ def admin_login():
             placeholder="Masukkan password admin"
         )
         submitted = st.form_submit_button(
-            "Masuk ke Dashboard Admin",
+            "Masuk",
             type="primary",
             use_container_width=True
         )
@@ -647,10 +1089,7 @@ def admin_login():
     if submitted:
         correct_username, correct_password = get_admin_credentials()
         if correct_username is None:
-            st.error(
-                "Kredensial admin belum diatur. Tambahkan "
-                "ADMIN_USERNAME dan ADMIN_PASSWORD di Streamlit Secrets."
-            )
+            notice("error", "Login admin belum dikonfigurasi. Hubungi pengelola sistem.")
         elif (
             hmac.compare_digest(username, correct_username)
             and hmac.compare_digest(password, correct_password)
@@ -658,7 +1097,7 @@ def admin_login():
             st.session_state["admin_authenticated"] = True
             st.rerun()
         else:
-            st.error("Username atau password salah.")
+            notice("error", "Username atau password salah.")
 
 
 # =========================================================
@@ -667,36 +1106,28 @@ def admin_login():
 init_db()
 
 mode = st.query_params.get("mode", "visitor").lower()
-if mode not in ("visitor", "admin"):
+if mode not in ("visitor", "admin", "display"):
     mode = "visitor"
 
 if mode == "visitor":
     # -----------------------------------------------------
-    # HALAMAN PENGUNJUNG - TANPA MENU ADMIN
+    # HALAMAN PENGUNJUNG
     # -----------------------------------------------------
     inject_css("560px")
-    app_header("QueueFlow", "Sistem antrean digital — ambil nomor, lalu tunggu panggilan.")
+    app_header(APP_NAME, APP_TAGLINE)
 
     live_now_serving()
 
     section("Ambil Nomor Antrean")
-    st.caption("Isi data berikut untuk mendapatkan nomor antrean.")
+    st.caption("Masukkan nama Anda dan pilih layanan yang dibutuhkan.")
 
     with st.form("visitor_ticket_form", clear_on_submit=True):
         visitor_name = st.text_input(
             "Nama Pengunjung",
-            placeholder="Masukkan nama lengkap"
+            placeholder="Masukkan nama lengkap",
+            max_chars=40
         )
-        service = st.selectbox(
-            "Pilih Layanan",
-            [
-                "Layanan Umum",
-                "Administrasi",
-                "Pembayaran",
-                "Konsultasi",
-                "Layanan Lainnya"
-            ]
-        )
+        service = st.selectbox("Pilih Layanan", SERVICES)
         submitted = st.form_submit_button(
             "Ambil Nomor Antrean",
             type="primary",
@@ -704,18 +1135,44 @@ if mode == "visitor":
         )
 
     if submitted:
-        if not visitor_name.strip():
-            st.error("Nama pengunjung wajib diisi.")
+        clean_name = visitor_name.strip()
+        last_time = st.session_state.get("last_ticket_time", 0)
+        if not clean_name:
+            notice("error", "Nama pengunjung wajib diisi.")
+        elif time.time() - last_time < TICKET_COOLDOWN_SEC:
+            notice("warning", "Mohon tunggu beberapa detik sebelum mengambil nomor lagi.")
         else:
-            number = create_ticket(visitor_name, service)
+            number = create_ticket(clean_name, service)
+            st.session_state["last_ticket_time"] = time.time()
             st.session_state["visitor_last_ticket"] = {
                 "number": number,
-                "name": visitor_name.strip(),
+                "name": clean_name,
                 "service": service
             }
-            st.success("Nomor antrean berhasil dibuat!")
+            st.query_params["t"] = number
+            notice("success", "Nomor antrean berhasil dibuat.")
 
     live_ticket()
+    render_print_button()
+    render_footer()
+
+elif mode == "display":
+    # -----------------------------------------------------
+    # LAYAR ANTREAN (untuk TV / monitor ruang tunggu)
+    # -----------------------------------------------------
+    inject_css("1400px")
+    app_header(APP_NAME, "Layar antrean")
+
+    sound_on = st.toggle("Aktifkan suara pengumuman di layar ini", key="display_sound")
+    if sound_on:
+        if "display_seen" not in st.session_state:
+            latest = get_latest_announcement()
+            st.session_state["display_seen"] = latest["id"] if latest else 0
+    else:
+        st.session_state.pop("display_seen", None)
+
+    live_display()
+    render_footer()
 
 else:
     # -----------------------------------------------------
@@ -723,14 +1180,15 @@ else:
     # -----------------------------------------------------
     if not admin_is_logged_in():
         inject_css("480px")
-        app_header("QueueFlow", "Panel petugas")
+        app_header(APP_NAME, "Panel petugas")
         admin_login()
+        render_footer()
     else:
         inject_css("1100px")
 
         header_left, header_right = st.columns([5, 1])
         with header_left:
-            app_header("QueueFlow Admin", "Panel khusus petugas untuk mengelola antrean.")
+            app_header(f"{APP_NAME} Admin", "Panel khusus petugas untuk mengelola antrean.")
         with header_right:
             if st.button("Keluar", use_container_width=True):
                 st.session_state["admin_authenticated"] = False
@@ -746,6 +1204,15 @@ else:
         counters, waiting, serving, stats = get_state()
         show_flash()
 
+        # Suara otomatis: berbunyi begitu antrean dipanggil.
+        announcement = st.session_state.pop("announce", None)
+        if announcement and (announcement.get("force") or st.session_state.get("voice_on", True)):
+            speak_component(
+                spoken_text(announcement["number"], announcement["visitor"], announcement["counter"]),
+                f'{announcement["number"]} → {announcement["counter"]}',
+                visible=True
+            )
+
         if menu == "Dashboard":
             page_title("Dashboard", "Ringkasan aktivitas antrean hari ini.")
 
@@ -754,6 +1221,7 @@ else:
                 ("Menunggu", stats["waiting"], "amber"),
                 ("Sedang Dilayani", stats["serving"], "green"),
                 ("Selesai", stats["completed"], "gray"),
+                ("Rata-rata Tunggu", f"{stats['avg_wait']} mnt" if stats["avg_wait"] is not None else "—", "blue"),
             ])
 
             section("Antrean yang Menunggu")
@@ -775,39 +1243,45 @@ else:
             else:
                 empty_state("Belum ada loket aktif.")
 
+            st.caption("Layar untuk TV ruang tunggu: tambahkan ?mode=display di akhir alamat aplikasi.")
+
         elif menu == "Pemanggilan Antrean":
-            page_title(
-                "Pemanggilan Antrean",
-                "Panggil nomor berdasarkan urutan FIFO: yang lebih dahulu mengambil tiket dilayani lebih dahulu."
-            )
+            page_title("Pemanggilan Antrean", "Panggil antrean berikutnya di setiap loket.")
+            st.toggle("Putar suara otomatis di perangkat ini saat memanggil", value=True, key="voice_on")
 
-            announcement = st.session_state.pop("announce", None)
-            if announcement:
-                announce(announcement["number"], announcement["visitor"], announcement["counter"])
-
-            section("Daftar Menunggu")
+            section("Menunggu")
             if waiting:
-                df_waiting = pd.DataFrame([
-                    {
-                        "Nomor": t["number"],
-                        "Nama": t["visitor_name"],
-                        "Layanan": t["service"],
-                        "Waktu Ambil": t["created_at"]
-                    } for t in waiting
-                ])
-                st.dataframe(df_waiting, use_container_width=True, hide_index=True)
+                for i, ticket in enumerate(waiting[:8], start=1):
+                    queue_item(
+                        ticket["number"], ticket["visitor_name"], ticket["service"],
+                        ticket["created_at"][11:16], posisi=i
+                    )
+                if len(waiting) > 8:
+                    st.caption(f"+ {len(waiting) - 8} antrean lainnya")
             else:
                 empty_state("Tidak ada antrean yang menunggu.")
 
-            section("Panggilan per Loket")
+            section("Loket")
             if not counters:
-                st.warning("Belum ada loket aktif.")
+                notice("warning", "Belum ada loket aktif.")
 
             def render_call(counter):
                 current = counter["current"]
                 loket_card(counter["name"], current)
 
                 if current:
+                    if st.button(
+                        "Selesai",
+                        key=f"complete_{counter['id']}",
+                        type="primary",
+                        use_container_width=True
+                    ):
+                        try:
+                            complete_ticket(counter["id"])
+                            flash("success", "Antrean selesai dilayani.")
+                        except ValueError as e:
+                            flash("warning", str(e))
+                        st.rerun()
                     c1, c2 = st.columns(2)
                     with c1:
                         if st.button(
@@ -815,22 +1289,27 @@ else:
                             key=f"recall_{counter['id']}",
                             use_container_width=True
                         ):
-                            st.session_state["announce"] = {
-                                "number": current["number"],
-                                "visitor": current["visitor_name"],
-                                "counter": counter["name"],
-                            }
+                            try:
+                                row = recall_ticket(counter["id"])
+                                st.session_state["announce"] = {
+                                    "number": row["number"],
+                                    "visitor": row["visitor_name"],
+                                    "counter": row["counter_name"],
+                                    "force": True,
+                                }
+                            except ValueError as e:
+                                flash("warning", str(e))
                             st.rerun()
                     with c2:
                         if st.button(
-                            "Selesaikan",
-                            key=f"complete_{counter['id']}",
-                            type="primary",
-                            use_container_width=True
+                            "Lewati",
+                            key=f"skip_{counter['id']}",
+                            use_container_width=True,
+                            help="Pengunjung tidak hadir saat dipanggil."
                         ):
                             try:
-                                complete_ticket(counter["id"])
-                                flash("success", "Antrean selesai dilayani.")
+                                skip_ticket(counter["id"])
+                                flash("warning", "Nomor dilewati karena pengunjung tidak hadir.")
                             except ValueError as e:
                                 flash("warning", str(e))
                             st.rerun()
@@ -839,7 +1318,8 @@ else:
                         "Panggil Antrean Berikutnya",
                         key=f"call_{counter['id']}",
                         type="primary",
-                        use_container_width=True
+                        use_container_width=True,
+                        disabled=not waiting
                     ):
                         try:
                             ticket = call_next(counter["id"])
@@ -851,30 +1331,30 @@ else:
                             flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}")
                             st.rerun()
                         except ValueError as e:
-                            st.warning(str(e))
+                            notice("warning", str(e))
 
             grid(counters, min(len(counters), 3), render_call)
 
         elif menu == "Manajemen Loket":
             page_title("Manajemen Loket", "Tambahkan loket untuk melayani antrean.")
 
-            with st.expander("Tambah Loket"):
-                with st.form("add_counter_form"):
-                    counter_name = st.text_input(
-                        "Nama Loket",
-                        placeholder="Contoh: Loket 03"
-                    )
-                    add_submitted = st.form_submit_button("Tambah Loket", type="primary")
-                    if add_submitted:
-                        if not counter_name.strip():
-                            st.error("Nama loket harus diisi.")
-                        else:
-                            try:
-                                add_counter(counter_name)
-                                flash("success", "Loket berhasil ditambahkan.")
-                                st.rerun()
-                            except ValueError as e:
-                                st.error(str(e))
+            with st.form("add_counter_form"):
+                counter_name = st.text_input(
+                    "Nama Loket",
+                    placeholder="Contoh: Loket 03",
+                    max_chars=30
+                )
+                add_submitted = st.form_submit_button("Tambah Loket", type="primary")
+                if add_submitted:
+                    if not counter_name.strip():
+                        notice("error", "Nama loket harus diisi.")
+                    else:
+                        try:
+                            add_counter(counter_name)
+                            flash("success", "Loket berhasil ditambahkan.")
+                            st.rerun()
+                        except ValueError as e:
+                            notice("error", str(e))
 
             section("Daftar Loket")
             if counters:
@@ -884,25 +1364,35 @@ else:
                 empty_state("Belum ada loket aktif.")
 
         elif menu == "Riwayat":
-            page_title("Riwayat Antrean", "Semua antrean yang sudah selesai dilayani.")
+            page_title("Riwayat Antrean", "Antrean yang sudah selesai atau dilewati.")
             history = get_history()
             if history:
-                df = pd.DataFrame(history).rename(columns={
-                    "number": "Nomor Antrean",
-                    "visitor_name": "Nama Pengunjung",
-                    "service": "Layanan",
-                    "counter_name": "Loket",
-                    "created_at": "Waktu Masuk",
-                    "called_at": "Waktu Dipanggil",
-                    "completed_at": "Waktu Selesai"
-                })
-                st.dataframe(df, use_container_width=True, hide_index=True)
-                csv = df.to_csv(index=False).encode("utf-8-sig")
+                status_label = {"completed": "Selesai", "skipped": "Dilewati"}
+                headers = ["Nomor", "Nama", "Layanan", "Loket", "Status", "Masuk", "Dipanggil", "Selesai"]
+
+                def row_values(r):
+                    return [
+                        r["number"], r["visitor_name"], r["service"], r["counter_name"] or "—",
+                        status_label.get(r["status"], r["status"]),
+                        (r["created_at"] or "")[:16], (r["called_at"] or "")[:16], (r["completed_at"] or "")[:16],
+                    ]
+
+                html_table(headers, [row_values(r) for r in history[:200]])
+                if len(history) > 200:
+                    st.caption(f"Menampilkan 200 terbaru dari {len(history)} riwayat. Unduh CSV untuk data lengkap.")
+
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(headers)
+                for r in history:
+                    writer.writerow([csv_safe(v) for v in row_values(r)])
                 st.download_button(
-                    "Download Riwayat CSV",
-                    data=csv,
+                    "Unduh Riwayat (CSV)",
+                    data=buf.getvalue().encode("utf-8-sig"),
                     file_name="riwayat_queueflow.csv",
                     mime="text/csv"
                 )
             else:
                 empty_state("Belum ada riwayat antrean.")
+
+        render_footer()
