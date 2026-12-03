@@ -13,8 +13,8 @@ import streamlit.components.v1 as components
 # =========================================================
 # KONFIGURASI (ubah di sini untuk menyesuaikan instansi)
 # =========================================================
-APP_NAME = "QueueFlow"
-APP_TAGLINE = "Ambil nomor antrean, lalu tunggu panggilan."
+APP_NAME = "SiLoket"
+APP_TAGLINE = "Sistem loket pelayanan: ambil nomor, lalu tunggu panggilan."
 # Setiap layanan punya kode sendiri. Nomor antrean = KODE-URUT, mis. A-001, A-002, P-001.
 # Urutan dimulai lagi dari 001 setiap hari untuk tiap layanan.
 # Kode: 1-3 huruf/angka, harus unik, tanpa spasi atau tanda "-".
@@ -35,12 +35,23 @@ WIB = timezone(timedelta(hours=7))
 
 st.set_page_config(
     page_title=APP_NAME,
-    page_icon="🎫",
+    page_icon="🏛️",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-DB_PATH = Path(__file__).with_name("queueflow.db")
+DB_PATH = Path(__file__).with_name("siloket.db")
+
+# Migrasi otomatis: database lama (queueflow.db) dipindah ke nama baru tanpa kehilangan data.
+_OLD_DB = Path(__file__).with_name("queueflow.db")
+if not DB_PATH.exists() and _OLD_DB.exists():
+    try:
+        for _suffix in ("", "-wal", "-shm"):
+            _old = _OLD_DB.with_name(_OLD_DB.name + _suffix)
+            if _old.exists():
+                _old.rename(DB_PATH.with_name(DB_PATH.name + _suffix))
+    except OSError:
+        DB_PATH = _OLD_DB   # gagal memindah: tetap pakai file lama agar data aman
 
 HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
@@ -941,34 +952,40 @@ def render_footer():
 # =========================================================
 # SUARA & CETAK (komponen JavaScript)
 # =========================================================
-SPEAK_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
-__ROOT__
-html,body{margin:0;background:transparent;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink)}
-.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
-  background:var(--card);border:1px solid var(--line);border-radius:16px;padding:9px 14px}
-.t{font-size:.68rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
-.n{font-size:1rem;font-weight:800;color:var(--ink)}
-.r{display:flex;align-items:center;gap:12px}
-.st{font-size:.8rem;color:var(--muted)}
-button{background:var(--card);color:var(--blue);border:1.5px solid var(--line);border-radius:10px;padding:7px 14px;
-  font-weight:700;cursor:pointer;transition:all .15s ease}
-button:hover{background:var(--blue-soft);border-color:var(--blue);transform:translateY(-1px)}
-</style></head><body>__BAR__<script>
-(function () {
-  var TEXT = __TEXT__;
-  var CID = __CID__;
-  var statusEl = document.getElementById('st');
-  function setStatus(s) { if (statusEl) statusEl.textContent = s; }
+ENGINE_JS = r'''
   var P = window;
   try { if (window.parent && window.parent.speechSynthesis) P = window.parent; } catch (e) {}
 
-  // Mesin suara dijalankan di halaman utama (bukan di iframe ini), karena Streamlit
-  // membuang iframe ini setiap halaman dirender ulang. Dengan begitu bunyi dan
+  // Mesin suara dijalankan di halaman utama (bukan di iframe), karena Streamlit
+  // membuang iframe setiap halaman dirender ulang. Dengan begitu bunyi dan
   // ucapan kedua tidak terputus dan panggilan berikutnya tetap berbunyi.
   function makeEngine() {
-    var E = { v: 3, seq: 0, ctx: null, played: {} };
+    var E = { v: 4, seq: 0, ctx: null, played: {} };
     var synth = window.speechSynthesis, UT = window.SpeechSynthesisUtterance;
     var AC = window.AudioContext || window.webkitAudioContext;
+
+    // Pengaturan suara tersimpan di browser perangkat ini (diatur dari menu Pengaturan suara).
+    function cfg() {
+      var c = { voice: '', rate: 0.9 };
+      try {
+        c.voice = window.localStorage.getItem('qf_voice') || '';
+        var r = parseFloat(window.localStorage.getItem('qf_rate'));
+        if (r >= 0.5 && r <= 1.5) c.rate = r;
+      } catch (e) {}
+      return c;
+    }
+    E.cfg = cfg;
+    E.voices = function () {
+      try { return synth ? (synth.getVoices() || []) : []; } catch (e) { return []; }
+    };
+    function pickVoice() {
+      var vs = E.voices(), want = cfg().voice, i;
+      if (want) {
+        for (i = 0; i < vs.length; i++) { if (vs[i].voiceURI === want || vs[i].name === want) return vs[i]; }
+      }
+      for (i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) return vs[i]; }
+      return null;
+    }
 
     function getCtx() {
       try {
@@ -1010,37 +1027,31 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
       } catch (e) { finish(); }
     }
 
-    function pickVoice() {
-      try {
-        var vs = synth.getVoices() || [];
-        for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) return vs[i]; }
-      } catch (e) {}
-      return null;
-    }
-
-    // Ucapan 2x berurutan: yang kedua mulai setelah yang pertama selesai.
-    function speakTwice(token, text, say) {
+    // Ucapan berurutan: yang berikutnya mulai setelah yang sebelumnya selesai.
+    function speakTimes(token, text, times, say) {
       if (!synth || !UT) { say('Browser tidak mendukung suara'); return; }
       try { synth.cancel(); } catch (e) {}
       setTimeout(function () {
         if (token !== E.seq) return;
-        var voice = pickVoice(), n = 0;
+        var voice = pickVoice(), rate = cfg().rate, n = 0;
         function one() {
           if (token !== E.seq) return;
           n++;
           var u = new UT(text), moved = false;
-          u.lang = 'id-ID'; u.rate = 0.9;
+          u.lang = voice && voice.lang ? voice.lang : 'id-ID';
+          u.rate = rate;
           if (voice) u.voice = voice;
           E.utt = u;
           function next() {
             if (moved) return; moved = true;
             if (token !== E.seq) return;
-            if (n < 2) setTimeout(one, 700); else say('Selesai diumumkan 2x');
+            if (n < times) setTimeout(one, 700);
+            else say(times > 1 ? 'Selesai diumumkan ' + times + 'x' : 'Selesai');
           }
-          u.onstart = function () { if (token === E.seq) say('Pengumuman ' + n + ' dari 2'); };
+          u.onstart = function () { if (token === E.seq) say(times > 1 ? 'Pengumuman ' + n + ' dari ' + times : 'Memutar suara…'); };
           u.onend = next;
           u.onerror = function (e) {
-            if (e && e.error === 'not-allowed') { moved = true; say('Browser memblokir suara. Klik Putar suara lagi.'); }
+            if (e && e.error === 'not-allowed') { moved = true; say('Browser memblokir suara. Klik tombol lagi.'); }
             else if (e && (e.error === 'interrupted' || e.error === 'canceled')) { moved = true; }
             else { next(); }
           };
@@ -1051,15 +1062,19 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
       }, 250);
     }
 
-    // manual=true untuk tombol "Putar suara lagi"; panggilan otomatis hanya sekali per cid.
-    E.play = function (text, cid, manual, report) {
+    // manual=true: selalu diputar (tombol). Otomatis: hanya sekali per cid.
+    // opts: { times: jumlah ucapan (default 2), nochime: true untuk melewati bunyi }
+    E.play = function (text, cid, manual, report, opts) {
+      opts = opts || {};
+      var times = opts.times || 2;
       function say(s) { try { if (report) report(s); } catch (e) {} }
       if (!manual && cid !== null && E.played[cid]) { say('Sudah diumumkan 2x'); return; }
       if (cid !== null) E.played[cid] = true;
       var token = ++E.seq;
       say('Memutar…');
       try { if (synth) synth.cancel(); } catch (e) {}
-      chime(token, function () { if (token === E.seq) speakTwice(token, text, say); });
+      if (opts.nochime) { speakTimes(token, text, times, say); return; }
+      chime(token, function () { if (token === E.seq) speakTimes(token, text, times, say); });
     };
     return E;
   }
@@ -1067,12 +1082,32 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
   var E = null;
   try {
     E = P.__qfEng;
-    if (!E || E.v !== 3) {
+    if (!E || E.v !== 4) {
       E = P.eval ? P.eval('(' + makeEngine.toString() + ')')() : makeEngine();
       P.__qfEng = E;
     }
   } catch (e) { E = makeEngine(); }
+'''
 
+SPEAK_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
+__ROOT__
+html,body{margin:0;background:transparent;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink)}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  background:var(--card);border:1px solid var(--line);border-radius:16px;padding:9px 14px}
+.t{font-size:.68rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.n{font-size:1rem;font-weight:800;color:var(--ink)}
+.r{display:flex;align-items:center;gap:12px}
+.st{font-size:.8rem;color:var(--muted)}
+button{background:var(--card);color:var(--blue);border:1.5px solid var(--line);border-radius:10px;padding:7px 14px;
+  font-weight:700;cursor:pointer;transition:all .15s ease}
+button:hover{background:var(--blue-soft);border-color:var(--blue);transform:translateY(-1px)}
+</style></head><body>__BAR__<script>
+(function () {
+  var TEXT = __TEXT__;
+  var CID = __CID__;
+  var statusEl = document.getElementById('st');
+  function setStatus(s) { if (statusEl) statusEl.textContent = s; }
+__ENGINE__
   var btn = document.getElementById('re');
   if (btn) btn.addEventListener('click', function () { E.play(TEXT, CID, true, setStatus); });
   E.play(TEXT, CID, false, setStatus);
@@ -1094,8 +1129,84 @@ def speak_component(text, title, visible=True, call_id=None):
             .replace("__ROOT__", root_css(get_theme()))
             .replace("__BAR__", bar)
             .replace("__TEXT__", js_str(text))
-            .replace("__CID__", js_str(call_id) if call_id is not None else "null"))
+            .replace("__CID__", js_str(call_id) if call_id is not None else "null")
+            .replace("__ENGINE__", ENGINE_JS))
     components.html(page, height=64 if visible else 0)
+
+
+VOICE_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
+__ROOT__
+html,body{margin:0;background:transparent;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink)}
+.box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px}
+label{display:block;font-size:.8rem;font-weight:700;color:var(--muted);margin:0 0 6px}
+select{width:100%;box-sizing:border-box;background:var(--input);color:var(--ink);border:1.5px solid var(--line);
+  border-radius:10px;padding:9px 10px;font-size:.95rem}
+.row{display:flex;align-items:center;gap:12px;margin-top:12px}
+input[type=range]{flex:1;accent-color:var(--btn)}
+.rv{min-width:42px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+button{background:var(--card);color:var(--blue);border:1.5px solid var(--line);border-radius:10px;padding:8px 16px;
+  font-weight:700;cursor:pointer;transition:all .15s ease}
+button:hover{background:var(--blue-soft);border-color:var(--blue)}
+.n{font-size:.8rem;color:var(--muted);margin-top:8px;min-height:1em}
+</style></head><body><div class="box">
+<label for="v">Suara pengumuman</label><select id="v"></select>
+<div class="row"><label for="r" style="margin:0">Kecepatan</label><input id="r" type="range" min="0.6" max="1.3" step="0.05"><span class="rv" id="rv"></span></div>
+<div class="row"><button id="t">Coba suara</button><span class="n" id="s"></span></div>
+<div class="n" id="n"></div>
+</div><script>
+(function () {
+  var TEST = __TEST__;
+__ENGINE__
+  var sel = document.getElementById('v'), rate = document.getElementById('r'), rv = document.getElementById('rv');
+  var note = document.getElementById('n'), stat = document.getElementById('s'), btn = document.getElementById('t');
+  function save(k, v) { try { P.localStorage.setItem(k, v); } catch (e) {} }
+  function setStat(x) { stat.textContent = x; }
+
+  function fill() {
+    var vs = E.voices();
+    if (!vs.length) { note.textContent = 'Memuat daftar suara…'; return false; }
+    var saved = E.cfg().voice, id = [], other = [];
+    vs.forEach(function (v) { (/^id/i.test(v.lang) ? id : other).push(v); });
+    sel.innerHTML = '';
+    function add(list, label) {
+      if (!list.length) return;
+      var g = document.createElement('optgroup'); g.label = label;
+      list.forEach(function (v) {
+        var o = document.createElement('option');
+        o.value = v.voiceURI || v.name;
+        o.textContent = v.name + ' (' + v.lang + ')';
+        if (saved && (o.value === saved || v.name === saved)) o.selected = true;
+        g.appendChild(o);
+      });
+      sel.appendChild(g);
+    }
+    add(id, 'Bahasa Indonesia'); add(other, 'Bahasa lain');
+    note.textContent = id.length ? '' : 'Perangkat ini tidak punya suara Indonesia. Pasang suara Indonesia di pengaturan sistem, atau pilih suara lain.';
+    return true;
+  }
+
+  var tries = 0;
+  if (!fill()) {
+    var iv = setInterval(function () { if (fill() || ++tries > 25) clearInterval(iv); }, 300);
+  }
+  try { P.speechSynthesis.addEventListener('voiceschanged', fill); } catch (e) {}
+
+  rate.value = E.cfg().rate; rv.textContent = Number(rate.value).toFixed(2) + 'x';
+  sel.addEventListener('change', function () { save('qf_voice', sel.value); setStat('Tersimpan'); });
+  rate.addEventListener('input', function () { rv.textContent = Number(rate.value).toFixed(2) + 'x'; save('qf_rate', rate.value); });
+  btn.addEventListener('click', function () { E.play(TEST, null, true, setStat, { times: 1, nochime: true }); });
+})();
+</script></body></html>"""
+
+
+def voice_settings_component():
+    """Pilihan suara + kecepatan untuk layar TV; tersimpan di browser perangkat itu."""
+    page = (VOICE_TMPL
+            .replace("__ROOT__", root_css(get_theme()))
+            .replace("__TEST__", js_str(spoken_text("Q20261203-A-001", "Contoh", "Loket 01")))
+            .replace("__ENGINE__", ENGINE_JS))
+    components.html(page, height=215)
+
 
 
 PRINT_TMPL = """<!doctype html><html><head><meta charset="utf-8"><style>
@@ -1555,6 +1666,9 @@ elif mode == "display":
     else:
         st.session_state.pop("display_seen", None)
 
+    with st.expander("Pengaturan suara (pilih suara dan kecepatan)"):
+        voice_settings_component()
+
     live_display()
     render_footer()
 
@@ -1669,7 +1783,7 @@ else:
                 st.download_button(
                     "Unduh Riwayat (CSV)",
                     data=buf.getvalue().encode("utf-8-sig"),
-                    file_name="riwayat_queueflow.csv",
+                    file_name="riwayat_siloket.csv",
                     mime="text/csv"
                 )
             else:
