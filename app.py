@@ -1430,17 +1430,11 @@ def admin_calling_live():
                     "Panggil Lagi",
                     key=f"recall_{counter['id']}",
                     use_container_width=True,
-                    help="Umumkan lagi nomor ini (suara 2x). Layar TV ikut mengumumkan."
+                    help="Umumkan lagi nomor ini di layar TV (suara 2x)."
                 ):
                     try:
                         row = recall_ticket(counter["id"])
-                        st.session_state["announce"] = {
-                            "number": row["number"],
-                            "visitor": row["visitor_name"],
-                            "counter": row["counter_name"],
-                            "id": row["ann_id"],
-                            "force": True,
-                        }
+                        flash("success", f"Memanggil lagi {row['number']} — suara diputar di layar TV.")
                     except ValueError as e:
                         flash("warning", str(e))
                     st.rerun()
@@ -1467,13 +1461,7 @@ def admin_calling_live():
             ):
                 try:
                     ticket = call_next(counter["id"])
-                    st.session_state["announce"] = {
-                        "number": ticket["number"],
-                        "visitor": ticket["visitor_name"],
-                        "counter": counter["name"],
-                        "id": ticket["ann_id"],
-                    }
-                    flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}")
+                    flash("success", f"Memanggil {ticket['number']} — {ticket['visitor_name']}. Suara diputar di layar TV.")
                     st.rerun()
                 except ValueError as e:
                     notice("warning", str(e))
@@ -1599,15 +1587,6 @@ else:
 
         show_flash()
 
-        # Suara otomatis: berbunyi begitu antrean dipanggil.
-        announcement = st.session_state.pop("announce", None)
-        if announcement and (announcement.get("force") or st.session_state.get("voice_on", True)):
-            speak_component(
-                spoken_text(announcement["number"], announcement["visitor"], announcement["counter"]),
-                f'{announcement["number"]} → {announcement["counter"]}',
-                visible=True, call_id=announcement.get("id")
-            )
-
         if menu == "Dashboard":
             page_title("Dashboard", "Ringkasan aktivitas antrean hari ini. Terbarui otomatis.")
             admin_dashboard_live()
@@ -1615,7 +1594,7 @@ else:
 
         elif menu == "Pemanggilan Antrean":
             page_title("Pemanggilan Antrean", "Panggil antrean berikutnya di setiap loket.")
-            st.toggle("Putar suara otomatis di perangkat ini saat memanggil", value=True, key="voice_on")
+            st.caption("Suara pemanggilan diputar di layar TV (?mode=display), bukan di halaman admin.")
             admin_calling_live()
 
         elif menu == "Manajemen Loket":
