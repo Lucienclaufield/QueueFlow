@@ -467,16 +467,34 @@ hr { border-color:var(--line) !important; }
 /* ---------- Form, input, dropdown ---------- */
 [data-testid="stForm"] { background:var(--card); border:1px solid var(--line); border-radius:20px;
   padding:1.4rem 1.4rem 1.1rem; box-shadow:0 8px 30px var(--shadow); }
-[data-baseweb="input"] > div, [data-baseweb="base-input"], [data-baseweb="select"] > div {
-  background:var(--input) !important; border:1.5px solid var(--line) !important; border-radius:12px !important; }
-[data-baseweb="input"]:focus-within > div, [data-baseweb="select"]:focus-within > div {
+/* Semua lapisan kolom input & dropdown ikut tema (latar, teks, caret, autofill) */
+[data-baseweb="input"], [data-baseweb="input"] > div, [data-baseweb="base-input"],
+[data-baseweb="textarea"], [data-baseweb="textarea"] > div,
+[data-baseweb="select"] > div, [data-baseweb="select"] > div > div,
+[data-testid="stTextInput"] > div > div, [data-testid="stSelectbox"] > div > div {
+  background:var(--input) !important; background-color:var(--input) !important; color:var(--ink) !important; }
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+  border:1.5px solid var(--line) !important; border-radius:12px !important; }
+[data-baseweb="input"] > div, [data-baseweb="base-input"], [data-baseweb="select"] > div > div {
+  border:none !important; border-radius:12px !important; }
+[data-baseweb="input"]:focus-within, [data-baseweb="textarea"]:focus-within, [data-baseweb="select"]:focus-within > div {
   border-color:var(--blue) !important; box-shadow:0 0 0 3px var(--blue-soft) !important; }
-input, textarea { color:var(--ink) !important; background:transparent !important; }
+input, textarea, [data-baseweb="select"] input {
+  color:var(--ink) !important; -webkit-text-fill-color:var(--ink) !important;
+  caret-color:var(--ink) !important; background:transparent !important; }
+input::placeholder, textarea::placeholder { color:var(--muted) !important; -webkit-text-fill-color:var(--muted) !important; opacity:.85 !important; }
+input:disabled, textarea:disabled { -webkit-text-fill-color:var(--muted) !important; opacity:.7 !important; }
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus {
+  -webkit-box-shadow:0 0 0 1000px var(--input) inset !important;
+  -webkit-text-fill-color:var(--ink) !important; caret-color:var(--ink) !important;
+  transition:background-color 9999s ease-out 0s; }
 [data-baseweb="select"] div, [data-baseweb="select"] span { color:var(--ink) !important; }
-[data-baseweb="select"] svg, [data-baseweb="input"] svg { fill:var(--muted) !important; }
-[data-baseweb="popover"] > div, [data-baseweb="popover"] ul, [data-baseweb="menu"], [role="listbox"] {
+[data-baseweb="select"] svg, [data-baseweb="input"] svg { fill:var(--muted) !important; color:var(--muted) !important; }
+[data-baseweb="popover"], [data-baseweb="popover"] > div, [data-baseweb="popover"] ul,
+[data-baseweb="menu"], [role="listbox"] {
   background:var(--card) !important; border-radius:12px !important; }
-[data-baseweb="popover"] li, [role="option"] { background:transparent !important; color:var(--ink) !important; }
+[data-baseweb="popover"] li, [role="option"], [role="option"] div {
+  background:transparent !important; color:var(--ink) !important; }
 [data-baseweb="popover"] li:hover, [role="option"]:hover, [role="option"][aria-selected="true"] {
   background:var(--blue-soft) !important; }
 label p { font-weight:600; font-size:.9rem; }
