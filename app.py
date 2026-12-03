@@ -961,121 +961,121 @@ button:hover{background:var(--blue-soft);border-color:var(--blue);transform:tran
   function setStatus(s) { if (statusEl) statusEl.textContent = s; }
   var P = window;
   try { if (window.parent && window.parent.speechSynthesis) P = window.parent; } catch (e) {}
-  var synth = P.speechSynthesis, UT = P.SpeechSynthesisUtterance;
-  var AC = P.AudioContext || P.webkitAudioContext;
 
-  // Hanya pemutaran terbaru yang berjalan. Pemutaran lama otomatis berhenti,
-  // jadi bunyi dan suara tidak pernah bertumpuk.
-  function newToken() { P.__qfSeq = (P.__qfSeq || 0) + 1; return P.__qfSeq; }
-  function alive(t) { return P.__qfSeq === t; }
+  // Mesin suara dijalankan di halaman utama (bukan di iframe ini), karena Streamlit
+  // membuang iframe ini setiap halaman dirender ulang. Dengan begitu bunyi dan
+  // ucapan kedua tidak terputus dan panggilan berikutnya tetap berbunyi.
+  function makeEngine() {
+    var E = { v: 3, seq: 0, ctx: null, played: {} };
+    var synth = window.speechSynthesis, UT = window.SpeechSynthesisUtterance;
+    var AC = window.AudioContext || window.webkitAudioContext;
 
-  // Satu AudioContext dipakai bersama (membuat baru tiap panggilan bikin bunyi terpotong).
-  function getCtx() {
-    try {
-      if (!AC) return null;
-      if (!P.__qfCtx || P.__qfCtx.state === 'closed') P.__qfCtx = new AC();
-      return P.__qfCtx;
-    } catch (e) { return null; }
-  }
-
-  // "Ding-dong" ~1.6 detik. Pengumuman baru dimulai SETELAH bunyi selesai.
-  function chime(token, done) {
-    var ctx = getCtx(), finished = false;
-    function finish() { if (!finished) { finished = true; done(); } }
-    if (!ctx) { finish(); return; }
-    function start() {
-      if (finished || !alive(token)) return;
-      if (ctx.state !== 'running') { finish(); return; }   // diblokir browser: lewati bunyi
-      var t0 = ctx.currentTime + 0.08;
-      [[880, 0], [659, 0.55]].forEach(function (n) {
-        [[1, 0.28], [2, 0.07]].forEach(function (h) {      // nada dasar + harmonik lembut
-          var o = ctx.createOscillator(), g = ctx.createGain();
-          o.type = 'sine'; o.frequency.value = n[0] * h[0];
-          o.connect(g); g.connect(ctx.destination);
-          var t = t0 + n[1];
-          g.gain.setValueAtTime(0.0001, t);
-          g.gain.exponentialRampToValueAtTime(h[1], t + 0.02);
-          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.95);
-          o.start(t); o.stop(t + 1.0);
-        });
-      });
-      setTimeout(finish, 1700);
+    function getCtx() {
+      try {
+        if (!AC) return null;
+        if (!E.ctx || E.ctx.state === 'closed') E.ctx = new AC();
+        return E.ctx;
+      } catch (e) { return null; }
     }
-    try {
-      var p = ctx.resume && ctx.resume();
-      if (p && p.then) {
-        p.then(start, finish);
-        // Jika resume lama (bunyi akan telat dan menabrak suara), lewati saja bunyinya.
-        setTimeout(function () { if (!finished && ctx.state !== 'running') finish(); }, 800);
-      } else { start(); }
-    } catch (e) { finish(); }
-  }
 
-  function pickVoice() {
-    try {
-      var vs = synth.getVoices() || [];
-      for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) return vs[i]; }
-    } catch (e) {}
-    return null;
-  }
-
-  // Ucapan 2x, berurutan (yang kedua mulai setelah yang pertama selesai).
-  function speakTwice(token) {
-    if (!synth || !UT) { setStatus('Browser tidak mendukung suara'); return; }
-    try { synth.cancel(); } catch (e) {}
-    setTimeout(function () {
-      if (!alive(token)) return;
-      var voice = pickVoice(), n = 0;
-      function one() {
-        if (!alive(token)) return;
-        n++;
-        var u = new UT(TEXT), moved = false;
-        u.lang = 'id-ID'; u.rate = 0.9;
-        if (voice) u.voice = voice;
-        P.__qfUtt = u;   // jaga referensi agar tidak dibuang browser sebelum selesai
-        function next() {
-          if (moved) return; moved = true;
-          if (!alive(token)) return;
-          if (n < 2) setTimeout(one, 700); else setStatus('Selesai diumumkan 2x');
-        }
-        u.onstart = function () { if (alive(token)) setStatus('Pengumuman ' + n + ' dari 2'); };
-        u.onend = next;
-        u.onerror = function (e) {
-          if (e && e.error === 'not-allowed') {
-            moved = true; setStatus('Browser memblokir suara. Klik Putar suara lagi.');
-          } else if (e && (e.error === 'interrupted' || e.error === 'canceled')) {
-            moved = true;
-          } else { next(); }
-        };
-        synth.speak(u);
-        setTimeout(next, 15000);   // pengaman jika onend tidak pernah terpanggil
+    // "Ding-dong" ~1.6 detik; pengumuman dimulai setelah bunyi selesai.
+    function chime(token, done) {
+      var ctx = getCtx(), finished = false;
+      function finish() { if (!finished) { finished = true; done(); } }
+      if (!ctx) { finish(); return; }
+      function start() {
+        if (finished || token !== E.seq) return;
+        if (ctx.state !== 'running') { finish(); return; }
+        var t0 = ctx.currentTime + 0.08;
+        [[880, 0], [659, 0.55]].forEach(function (n) {
+          [[1, 0.28], [2, 0.07]].forEach(function (h) {
+            var o = ctx.createOscillator(), g = ctx.createGain();
+            o.type = 'sine'; o.frequency.value = n[0] * h[0];
+            o.connect(g); g.connect(ctx.destination);
+            var t = t0 + n[1];
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.exponentialRampToValueAtTime(h[1], t + 0.02);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + 0.95);
+            o.start(t); o.stop(t + 1.0);
+          });
+        });
+        setTimeout(finish, 1700);
       }
-      one();
-    }, 250);
+      try {
+        var p = ctx.resume && ctx.resume();
+        if (p && p.then) {
+          p.then(start, finish);
+          setTimeout(function () { if (!finished && ctx.state !== 'running') finish(); }, 800);
+        } else { start(); }
+      } catch (e) { finish(); }
+    }
+
+    function pickVoice() {
+      try {
+        var vs = synth.getVoices() || [];
+        for (var i = 0; i < vs.length; i++) { if (/^id/i.test(vs[i].lang)) return vs[i]; }
+      } catch (e) {}
+      return null;
+    }
+
+    // Ucapan 2x berurutan: yang kedua mulai setelah yang pertama selesai.
+    function speakTwice(token, text, say) {
+      if (!synth || !UT) { say('Browser tidak mendukung suara'); return; }
+      try { synth.cancel(); } catch (e) {}
+      setTimeout(function () {
+        if (token !== E.seq) return;
+        var voice = pickVoice(), n = 0;
+        function one() {
+          if (token !== E.seq) return;
+          n++;
+          var u = new UT(text), moved = false;
+          u.lang = 'id-ID'; u.rate = 0.9;
+          if (voice) u.voice = voice;
+          E.utt = u;
+          function next() {
+            if (moved) return; moved = true;
+            if (token !== E.seq) return;
+            if (n < 2) setTimeout(one, 700); else say('Selesai diumumkan 2x');
+          }
+          u.onstart = function () { if (token === E.seq) say('Pengumuman ' + n + ' dari 2'); };
+          u.onend = next;
+          u.onerror = function (e) {
+            if (e && e.error === 'not-allowed') { moved = true; say('Browser memblokir suara. Klik Putar suara lagi.'); }
+            else if (e && (e.error === 'interrupted' || e.error === 'canceled')) { moved = true; }
+            else { next(); }
+          };
+          synth.speak(u);
+          setTimeout(next, 15000);
+        }
+        one();
+      }, 250);
+    }
+
+    // manual=true untuk tombol "Putar suara lagi"; panggilan otomatis hanya sekali per cid.
+    E.play = function (text, cid, manual, report) {
+      function say(s) { try { if (report) report(s); } catch (e) {} }
+      if (!manual && cid !== null && E.played[cid]) { say('Sudah diumumkan 2x'); return; }
+      if (cid !== null) E.played[cid] = true;
+      var token = ++E.seq;
+      say('Memutar…');
+      try { if (synth) synth.cancel(); } catch (e) {}
+      chime(token, function () { if (token === E.seq) speakTwice(token, text, say); });
+    };
+    return E;
   }
 
-  function play() {
-    var token = newToken();
-    setStatus('Memutar…');
-    try { if (synth) synth.cancel(); } catch (e) {}
-    chime(token, function () { if (alive(token)) speakTwice(token); });
-  }
-
-  // Setiap panggilan hanya diputar otomatis sekali (ding-dong + 2x ucapan).
-  // Rerun halaman tidak akan mengulanginya; ulangi lewat tombol Panggil Lagi.
-  var KEY = 'qf_called_' + CID, store = null;
-  try { store = P.sessionStorage; } catch (e) {}
-  function alreadyPlayed() { try { return !!store && store.getItem(KEY) === '1'; } catch (e) { return false; } }
-  function markPlayed() { try { if (store) store.setItem(KEY, '1'); } catch (e) {} }
+  var E = null;
+  try {
+    E = P.__qfEng;
+    if (!E || E.v !== 3) {
+      E = P.eval ? P.eval('(' + makeEngine.toString() + ')')() : makeEngine();
+      P.__qfEng = E;
+    }
+  } catch (e) { E = makeEngine(); }
 
   var btn = document.getElementById('re');
-  if (btn) btn.addEventListener('click', play);
-  if (CID !== null && alreadyPlayed()) {
-    setStatus('Sudah diumumkan 2x');
-  } else {
-    markPlayed();
-    play();
-  }
+  if (btn) btn.addEventListener('click', function () { E.play(TEXT, CID, true, setStatus); });
+  E.play(TEXT, CID, false, setStatus);
 })();
 </script></body></html>"""
 
