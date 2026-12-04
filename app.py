@@ -663,21 +663,34 @@ input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:foc
   background:transparent !important; color:var(--ink) !important; }
 [data-baseweb="popover"] li:hover, [role="option"]:hover, [role="option"][aria-selected="true"] {
   background:var(--blue-soft) !important; }
-/* Kalender pada kolom tanggal/rentang tanggal: teks ikut tema (terbaca di mode gelap) */
-[data-baseweb="datepicker"], [data-baseweb="calendar"], [data-baseweb="calendar"] > div {
-  background:var(--card) !important; color:var(--ink) !important; }
-[data-baseweb="calendar"] div, [data-baseweb="calendar"] span,
-[data-baseweb="calendar"] button, [data-baseweb="calendar"] abbr { color:var(--ink); }
-[data-baseweb="calendar"] [role="columnheader"], [data-baseweb="calendar"] abbr { color:var(--muted) !important; }
-[data-baseweb="calendar"] svg { fill:var(--ink) !important; color:var(--ink) !important; }
-[data-baseweb="calendar"] [role="gridcell"]:hover > div,
-[data-baseweb="calendar"] [role="button"]:hover { background:var(--blue-soft) !important; }
-[data-baseweb="calendar"] [aria-disabled="true"], [data-baseweb="calendar"] [aria-disabled="true"] div {
-  color:var(--muted) !important; opacity:.45; }
-[data-baseweb="calendar"] [aria-selected="true"], [data-baseweb="calendar"] [aria-selected="true"] div,
-[data-baseweb="calendar"] [aria-selected="true"] span { color:#fff !important; }
-/* Teks isian rentang tanggal di dalam kolom */
-[data-testid="stDateInput"] input { color:var(--ink) !important; -webkit-text-fill-color:var(--ink) !important; }
+/* Kolom isian tanggal / rentang tanggal: latar dan teks selalu dipasangkan (mengikuti tema) */
+[data-testid="stDateInput"] div:not([data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] *) {
+  background-color:var(--input) !important; }
+[data-testid="stDateInput"] :is(div, span, input, p):not([data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] *) {
+  color:var(--ink) !important; -webkit-text-fill-color:var(--ink) !important; caret-color:var(--ink) !important; }
+[data-testid="stDateInput"] input { background:transparent !important; }
+[data-testid="stDateInput"] input::placeholder { color:var(--muted) !important; -webkit-text-fill-color:var(--muted) !important; }
+[data-testid="stDateInput"] svg { fill:var(--muted) !important; color:var(--muted) !important; }
+
+/* Kalender pop-up: selalu terang dengan warna tetap, supaya terbaca di tema apa pun */
+[data-baseweb="calendar"], [data-testid="stDateInputCalendar"],
+[data-baseweb="popover"]:has([data-baseweb="calendar"]),
+[data-baseweb="popover"]:has([data-baseweb="calendar"]) > div {
+  background:#F4F8FF !important; color:#0B2A5B !important; border-radius:12px !important; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) :is(div, span, button, abbr, p) {
+  color:#0B2A5B; -webkit-text-fill-color:#0B2A5B; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) :is([data-baseweb="select"], [data-baseweb="select"] div) {
+  background:transparent !important; color:#0B2A5B !important; -webkit-text-fill-color:#0B2A5B !important; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) svg { fill:#0B2A5B !important; color:#0B2A5B !important; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) [role="columnheader"],
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) abbr {
+  color:#5B6B8C !important; -webkit-text-fill-color:#5B6B8C !important; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) [aria-disabled="true"],
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) [aria-disabled="true"] div {
+  color:#8FA0BD !important; -webkit-text-fill-color:#8FA0BD !important; }
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) [aria-selected="true"],
+:is([data-baseweb="calendar"], [data-testid="stDateInputCalendar"]) [aria-selected="true"] :is(div, span) {
+  color:#FFFFFF !important; -webkit-text-fill-color:#FFFFFF !important; }
 /* Sembunyikan "Press Enter to submit form" dan penghitung karakter (batas 40 tetap berlaku) */
 [data-testid="InputInstructions"], [data-testid="stTextInput"] [data-testid*="nstructions"] { display:none !important; }
 label p { font-weight:600; font-size:.9rem; }
