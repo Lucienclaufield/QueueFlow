@@ -390,20 +390,19 @@ def _minutes(a, b):
     return f"(julianday({a}) - julianday({b})) * 1440"
 
 
-def get_report_months():
-    """Daftar bulan (YYYY-MM) yang punya data, terbaru dulu; bulan ini selalu ada."""
+def get_report_earliest():
+    """Tanggal tiket paling awal di database (date), atau None bila kosong."""
     with connect() as con:
-        months = [r[0] for r in con.execute(
-            "SELECT DISTINCT substr(created_at,1,7) FROM tickets ORDER BY 1 DESC"
-        )]
-    this_month = today().strftime("%Y-%m")
-    if this_month not in months:
-        months.insert(0, this_month)
-    return months
+        r = con.execute("SELECT MIN(substr(created_at,1,10)) FROM tickets").fetchone()
+    try:
+        return datetime.strptime(r[0], "%Y-%m-%d").date() if r and r[0] else None
+    except ValueError:
+        return None
 
 
-def get_monthly_report(month):
-    """Rekap satu bulan (month = 'YYYY-MM'): ringkasan, per layanan, per loket, per hari."""
+def get_report(start, end):
+    """Rekap rentang tanggal (start dan end berformat 'YYYY-MM-DD', keduanya ikut dihitung):
+    ringkasan, per layanan, per loket, per hari, dan rincian tiket."""
     with connect() as con:
         con.row_factory = sqlite3.Row
         summary = dict(con.execute(f"""
@@ -414,8 +413,8 @@ def get_monthly_report(month):
                    AVG(CASE WHEN called_at IS NOT NULL THEN {_minutes('called_at','created_at')} END) AS avg_wait,
                    AVG(CASE WHEN status='completed' AND called_at IS NOT NULL
                             THEN {_minutes('completed_at','called_at')} END) AS avg_service
-            FROM tickets WHERE substr(created_at,1,7)=?
-        """, (month,)).fetchone())
+            FROM tickets WHERE substr(created_at,1,10) BETWEEN ? AND ?
+        """, (start, end)).fetchone())
         summary = {k: (v or 0) if k in ("total", "completed", "skipped", "cancelled") else v
                    for k, v in summary.items()}
 
@@ -425,9 +424,9 @@ def get_monthly_report(month):
                    SUM(status='skipped') AS skipped,
                    SUM(status='cancelled') AS cancelled,
                    AVG(CASE WHEN called_at IS NOT NULL THEN {_minutes('called_at','created_at')} END) AS avg_wait
-            FROM tickets WHERE substr(created_at,1,7)=?
+            FROM tickets WHERE substr(created_at,1,10) BETWEEN ? AND ?
             GROUP BY service ORDER BY total DESC, service
-        """, (month,))]
+        """, (start, end))]
 
         per_counter = [dict(r) for r in con.execute(f"""
             SELECT c.name AS counter, COUNT(*) AS called,
@@ -435,25 +434,25 @@ def get_monthly_report(month):
                    SUM(t.status='skipped') AS skipped,
                    AVG(CASE WHEN t.status='completed' THEN {_minutes('t.completed_at','t.called_at')} END) AS avg_service
             FROM tickets t JOIN counters c ON c.id=t.counter_id
-            WHERE substr(t.created_at,1,7)=? AND t.called_at IS NOT NULL
+            WHERE substr(t.created_at,1,10) BETWEEN ? AND ? AND t.called_at IS NOT NULL
             GROUP BY c.id ORDER BY c.id
-        """, (month,))]
+        """, (start, end))]
 
         per_day = [dict(r) for r in con.execute("""
             SELECT substr(created_at,1,10) AS day, COUNT(*) AS total,
                    SUM(status='completed') AS completed,
                    SUM(status='skipped') AS skipped,
                    SUM(status='cancelled') AS cancelled
-            FROM tickets WHERE substr(created_at,1,7)=?
+            FROM tickets WHERE substr(created_at,1,10) BETWEEN ? AND ?
             GROUP BY day ORDER BY day
-        """, (month,))]
+        """, (start, end))]
 
         detail = [dict(r) for r in con.execute("""
             SELECT t.number, t.visitor_name, t.service, t.status,
                    c.name AS counter_name, t.created_at, t.called_at, t.completed_at
             FROM tickets t LEFT JOIN counters c ON c.id=t.counter_id
-            WHERE substr(t.created_at,1,7)=? ORDER BY t.id
-        """, (month,))]
+            WHERE substr(t.created_at,1,10) BETWEEN ? AND ? ORDER BY t.id
+        """, (start, end))]
     return summary, per_service, per_counter, per_day, detail
 
 
@@ -528,12 +527,13 @@ def fmt_menit(x):
     return "—" if x is None else f"{x:.1f} mnt"
 
 
-def fmt_bulan(month):
-    try:
-        y, m = month.split("-")
-        return f"{BULAN[int(m) - 1]} {y}"
-    except (ValueError, IndexError):
-        return str(month)
+def fmt_tgl(d):
+    """date -> '3 Desember 2026'"""
+    return f"{d.day} {BULAN[d.month - 1]} {d.year}"
+
+
+def fmt_periode(start, end):
+    return fmt_tgl(start) if start == end else f"{fmt_tgl(start)} s.d. {fmt_tgl(end)}"
 
 
 def csv_safe(value):
@@ -1486,7 +1486,7 @@ def render_waiting_list(waiting, limit):
 def admin_dashboard_live():
     counters, waiting, serving, stats = get_state()
     t = datetime.now(WIB)
-    st.caption(f"Data hari ini: {HARI[t.weekday()]}, {t.day} {BULAN[t.month - 1]} {t.year} · otomatis mulai dari nol setiap ganti hari")
+    st.caption(f"Data hari ini: {HARI[t.weekday()]}, {t.day} {BULAN[t.month - 1]} {t.year} · otomatis mulai dari nol setiap ganti hari · rekap hari lain ada di menu Laporan")
 
     metric_row([
         ("Total Pengunjung", stats["total"], "blue"),
@@ -1694,7 +1694,7 @@ else:
 
         menu = st.radio(
             "Menu Admin",
-            ["Dashboard", "Pemanggilan Antrean", "Manajemen Loket", "Riwayat", "Laporan Bulanan"],
+            ["Dashboard", "Pemanggilan Antrean", "Manajemen Loket", "Riwayat", "Laporan"],
             horizontal=True,
             label_visibility="collapsed"
         )
@@ -1789,14 +1789,58 @@ else:
             else:
                 empty_state("Belum ada riwayat antrean.")
 
-        elif menu == "Laporan Bulanan":
-            page_title("Laporan Bulanan", "Rekap pengunjung masuk dan layanan per bulan, siap diunduh untuk laporan.")
-            months = get_report_months()
-            month = st.selectbox("Pilih bulan", months, format_func=fmt_bulan)
-            summary, per_service, per_counter, per_day, detail = get_monthly_report(month)
+        elif menu == "Laporan":
+            page_title("Laporan", "Pilih tanggal di kalender untuk melihat rekap hari, minggu, atau bulan tertentu, lalu unduh untuk laporan.")
+
+            hari_ini = today()
+            awal_bulan = hari_ini.replace(day=1)
+            batas_min = min(get_report_earliest() or hari_ini, awal_bulan)
+
+            # Nilai awal: dari tanggal 1 bulan ini sampai hari ini.
+            # Bila nilai tersimpan di luar batas (mis. data dihapus), kembali ke nilai awal.
+            tersimpan = st.session_state.get("lap_range")
+            if not (isinstance(tersimpan, tuple) and tersimpan
+                    and all(batas_min <= d <= hari_ini for d in tersimpan)):
+                st.session_state["lap_range"] = (awal_bulan, hari_ini)
+
+            def _atur_rentang(a, b):
+                mulai = max(a, batas_min)            # tidak boleh sebelum data tertua
+                akhir = max(min(b, hari_ini), mulai)  # dan tidak boleh melewati hari ini
+                st.session_state["lap_range"] = (mulai, akhir)
+
+            bulan_lalu_akhir = awal_bulan - timedelta(days=1)
+            pilihan_cepat = [
+                ("Hari ini", hari_ini, hari_ini),
+                ("Kemarin", hari_ini - timedelta(days=1), hari_ini - timedelta(days=1)),
+                ("7 hari terakhir", hari_ini - timedelta(days=6), hari_ini),
+                ("Bulan ini", awal_bulan, hari_ini),
+                ("Bulan lalu", bulan_lalu_akhir.replace(day=1), bulan_lalu_akhir),
+            ]
+            kolom_cepat = st.columns(len(pilihan_cepat))
+            for kol, (nama, a, b) in zip(kolom_cepat, pilihan_cepat):
+                with kol:
+                    st.button(nama, key=f"cepat_{nama}", on_click=_atur_rentang,
+                              args=(a, b), use_container_width=True)
+
+            rentang = st.date_input(
+                "Rentang tanggal (klik tanggal awal, lalu tanggal akhir)",
+                key="lap_range", min_value=batas_min, max_value=hari_ini,
+                format="DD/MM/YYYY"
+            )
+            # Baru satu tanggal dipilih = rekap untuk satu hari itu.
+            if isinstance(rentang, (tuple, list)):
+                start, end = rentang[0], rentang[-1]
+            else:
+                start = end = rentang
+            label_periode = fmt_periode(start, end)
+            st.caption(f"Periode: {label_periode}")
+
+            summary, per_service, per_counter, per_day, detail = get_report(
+                start.isoformat(), end.isoformat()
+            )
 
             if summary["total"] == 0:
-                empty_state(f"Belum ada data antrean pada {fmt_bulan(month)}.")
+                empty_state(f"Belum ada data antrean pada periode {label_periode}.")
             else:
                 metric_row([
                     ("Total Masuk", summary["total"], "blue"),
@@ -1837,7 +1881,7 @@ else:
                          "waiting": "Menunggu", "serving": "Dilayani"}
                 rekap = io.StringIO()
                 w = csv.writer(rekap)
-                w.writerow([f"Laporan Antrean {APP_NAME}", fmt_bulan(month)])
+                w.writerow([f"Laporan Antrean {APP_NAME}", label_periode])
                 w.writerow([])
                 w.writerow(["RINGKASAN"])
                 w.writerow(["Total masuk", "Selesai", "Dilewati", "Dibatalkan", "Rata-rata tunggu (mnt)", "Rata-rata layanan (mnt)"])
@@ -1874,16 +1918,16 @@ else:
                 d1, d2 = st.columns(2)
                 with d1:
                     st.download_button(
-                        "Unduh Rekap Bulanan (CSV)",
+                        "Unduh Rekap (CSV)",
                         data=rekap.getvalue().encode("utf-8-sig"),
-                        file_name=f"rekap_{month}.csv", mime="text/csv",
+                        file_name=f"rekap_{start.isoformat()}_{end.isoformat()}.csv", mime="text/csv",
                         use_container_width=True, type="primary"
                     )
                 with d2:
                     st.download_button(
                         "Unduh Rincian Tiket (CSV)",
                         data=rinci.getvalue().encode("utf-8-sig"),
-                        file_name=f"rincian_{month}.csv", mime="text/csv",
+                        file_name=f"rincian_{start.isoformat()}_{end.isoformat()}.csv", mime="text/csv",
                         use_container_width=True
                     )
 
